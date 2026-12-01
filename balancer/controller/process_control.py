@@ -40,6 +40,31 @@ def _resolve_process(pid):
     return name, cmdline, exe
 
 
+def proc_start_time(pid):
+    """Start time of ``pid`` in clock ticks since boot, or None if it is gone.
+
+    Together with the pid this identifies one process for good: a recycled pid
+    gets a different start time.  Used to make sure a signal sent to a pid we
+    remembered (a held app) still reaches the process we meant.
+    """
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            stat = f.read()
+        # comm may contain spaces/parentheses; the fields after it start past the last ")".
+        # starttime is field 22 overall, i.e. index 19 once pid and comm are cut off.
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def is_same_process(pid, start_time):
+    """True if ``pid`` is alive and is the process that had ``start_time``.
+
+    A missing ``start_time`` cannot vouch for anything, so it never matches.
+    """
+    return start_time is not None and proc_start_time(pid) == start_time
+
+
 def kill_process(pid, force=False):
     """Send SIGTERM (or SIGKILL when force) to a PID. Returns (ok, message)."""
     name, cmdline, _ = _resolve_process(pid)

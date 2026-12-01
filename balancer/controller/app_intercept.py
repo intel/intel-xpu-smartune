@@ -1,17 +1,21 @@
 # Copyright (c) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes as ct
 import os
 import re
 import shlex
 import signal
+import subprocess
+import time
 from multiprocessing import JoinableQueue
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from typing import Any, List, Set, Union
 
 import psutil
 from bcc import BPF
 from controller.control_manager import ControlManager
+from controller.process_control import proc_start_time
 from db.DatabaseModel import AIAppPriority
 from utils import app_utils
 from utils.logger import get_logger
@@ -21,6 +25,12 @@ logger = get_logger(__name__)
 # Constants matching those defined in the BPF C code
 COMM_LEN = 32
 PY_MAX_FILE_LEN = 64
+KCOMM_LEN = 16  # TASK_COMM_LEN; the kernel keeps at most 15 bytes of a process name
+
+# A task the kernel stopped (bpf_event.c) that user space has not acknowledged
+# within this long is one nobody will resume (event lost, handler failed): release it.
+ORPHAN_HOLD_NS = 3 * 1_000_000_000
+ORPHAN_SWEEP_INTERVAL = 1.0
 
 # Interpreter/shell executables whose real program identity lives in the cmdline
 # (e.g. "python train.py", "bash run.sh") rather than in comm/argv0.  When a
@@ -59,6 +69,14 @@ class AppIntercept(metaclass=SingletonMeta):
     def __init__(self, c_src_file: str = "bpf_event.c"):
         self.bpf = BPF(src_file=c_src_file, cflags=["-Wno-duplicate-decl-specifier"])
         self.control_manager = ControlManager()
+        # In-kernel hold (see bpf_event.c).  _hold_keys mirrors what is in hold_comm.
+        self._hold_keys: Set[bytes] = set()
+        # lower-cased name/commandline/process_names token -> app, for spotting
+        # launches whose process name does not match bpf_name (see _log_possible_miss)
+        self._near_miss_tokens: dict = {}
+        self._near_miss_seen: dict = {}
+        self._app_executables: dict = {}
+        self._last_orphan_sweep = 0.0
         self.monitored_apps: Set[str] = set()
         self.handled_processes: Set[int] = set()
         self.controlled_app_map = []
@@ -94,6 +112,7 @@ class AppIntercept(metaclass=SingletonMeta):
         initial_level, *_ = self.control_manager.get_current_pressure_level()
         if initial_level == "critical":
             self._system_critical.set()
+        self._set_hold_gate(initial_level == "critical")
 
     def rebuild_controlled_map(self):
         self.controlled_app_map = app_utils.get_controlled_apps()
@@ -107,6 +126,7 @@ class AppIntercept(metaclass=SingletonMeta):
         whether to issue SIGSTOP without polling the pressure monitor on every
         BPF exec event.
         """
+        self._set_hold_gate(is_critical)
         if is_critical:
             self._system_critical.set()
             logger.info("System pressure entered critical – low-priority app launches will be intercepted")
@@ -197,10 +217,167 @@ class AppIntercept(metaclass=SingletonMeta):
         self._comm_to_app = comm_to_app
         self._filename_exe_to_app = filename_exe_to_app
         self._app_match_cfg = app_match_cfg
+        self._app_executables = app_executables
+        near_miss: dict[str, str] = {}
+        for item in cnf_apps:
+            app_name = (item.get('name') or '').strip()
+            if app_name not in self.monitored_apps:
+                continue
+            raw = [app_name, os.path.basename(str(item.get('commandline') or '').split(' ')[0])]
+            raw += [str(x) for x in (item.get('process_names') or [])]
+            for tok in raw:
+                tok = tok.strip().lower()
+                # Short tokens ("sh", "ls") would flag half the system; skip names already
+                # matched exactly, those are not misses.
+                if len(tok) >= 3 and tok not in comm_to_app:
+                    near_miss.setdefault(tok, app_name)
+        self._near_miss_tokens = near_miss
+        self._sync_hold_map(app_executables, app_match_cfg)
         # Any string whose presence in comm or filename justifies a full match check
         self._quick_filter = frozenset(
             set(comm_to_app.keys()) | set(filename_exe_to_app.keys())
         )
+
+    def _set_hold_gate(self, on: bool) -> None:
+        """Arm or disarm the in-kernel hold (armed only while the system is critical)."""
+        try:
+            self.bpf["hold_gate"][ct.c_int(0)] = ct.c_uint(1 if on else 0)
+            logger.info(f"In-kernel hold gate {'armed' if on else 'disarmed'}")
+        except Exception as e:
+            logger.warning(f"Could not set the in-kernel hold gate to {on}: {e}")
+
+    def _sync_hold_map(self, app_executables: dict, app_match_cfg: dict) -> None:
+        """Mirror the apps that may be held in the kernel into BPF's hold_comm map.
+
+        The kernel can only compare the process name (comm), so an app goes in only
+        where that comparison is exact and the app is the sort that gets held: not
+        critical (those never wait), not instance-matched (that needs the cmdline),
+        a real program name rather than an interpreter, and short enough that comm
+        is not a truncation of it.  Every other app keeps the user-space path, which
+        stops it a little later; the kernel list is an acceleration, never the rule.
+        """
+        wanted: Set[bytes] = set()
+        skipped: list[str] = []
+        for app in self.monitored_apps:
+            data = self._app_map_index.get(app.lower())
+            if not data:
+                skipped.append(f"{app}: not in the controlled-app table")
+                continue
+            if str(data.get('priority', 'low')).lower() == 'critical':
+                skipped.append(f"{app}: critical priority")
+                continue
+            if app_match_cfg.get(app.lower(), {}).get('mode') == 'instance':
+                skipped.append(f"{app}: match_mode=instance")
+                continue
+            for exe in app_executables.get(app, []):
+                key = exe.strip().lower().encode('utf-8', 'ignore')
+                if not key or len(key) >= KCOMM_LEN or b'/' in key:
+                    skipped.append(f"{app}: bpf_name '{exe}' is empty, has a path or is 16+ bytes")
+                    continue
+                if _basename_is_interpreter(key.decode('utf-8', 'ignore')):
+                    skipped.append(f"{app}: bpf_name '{exe}' is an interpreter")
+                    continue
+                wanted.add(key)
+
+        table = self.bpf["hold_comm"]
+        try:
+            for key in self._hold_keys - wanted:
+                k = table.Key()
+                k.comm = key
+                try:
+                    del table[k]
+                except KeyError:
+                    pass
+            for key in wanted - self._hold_keys:
+                k = table.Key()
+                k.comm = key
+                table[k] = ct.c_ubyte(1)
+            if wanted != self._hold_keys or skipped:
+                logger.info(
+                    "In-kernel hold list: %s; user-space path only for: %s",
+                    sorted(k.decode() for k in wanted) or "none", skipped or "none")
+            self._hold_keys = wanted
+        except Exception as e:
+            logger.warning(f"Could not sync the in-kernel hold list: {e}")
+
+    def _ack_hold(self, pid: int) -> None:
+        """Tell the kernel user space has taken over the task it stopped."""
+        try:
+            del self.bpf["unacked"][ct.c_uint(pid)]
+        except Exception:
+            pass  # not there: already acknowledged, or the task exited
+
+    def _release_kernel_hold(self, pid: int, reason: str) -> None:
+        """Resume a task the kernel stopped but we will not hold, and acknowledge it."""
+        try:
+            os.kill(pid, signal.SIGCONT)
+            logger.info(f"Released kernel-held PID {pid}: {reason}")
+        except ProcessLookupError:
+            pass
+        except OSError as e:
+            logger.warning(f"Could not resume kernel-held PID {pid}: {e}")
+        self._ack_hold(pid)
+
+    def sweep_orphan_holds(self) -> None:
+        """Resume tasks the kernel stopped that user space never acknowledged.
+
+        The stop is made in the kernel while the decision is made here; a lost perf
+        event or a failing handler would otherwise leave the task stopped for good.
+        Cheap and rate-limited, so the poll loop can call it every pass.
+        """
+        now = time.monotonic()
+        if now - self._last_orphan_sweep < ORPHAN_SWEEP_INTERVAL:
+            return
+        self._last_orphan_sweep = now
+        try:
+            now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            stale = [k.value for k, v in self.bpf["unacked"].items()
+                     if now_ns - v.value > ORPHAN_HOLD_NS]
+        except Exception as e:
+            logger.debug(f"Orphan-hold sweep failed: {e}")
+            return
+        for pid in stale:
+            self._release_kernel_hold(pid, "no acknowledgement from the handler")
+
+    def disable_kernel_hold(self) -> None:
+        """Stop holding in the kernel and resume whatever it is still holding (shutdown)."""
+        self._set_hold_gate(False)
+        try:
+            pids = [k.value for k, _ in self.bpf["unacked"].items()]
+        except Exception:
+            pids = []
+        for pid in pids:
+            self._release_kernel_hold(pid, "shutting down")
+
+    def on_events_lost(self, cpu: int, lost: int) -> None:
+        """perf_buffer lost-event callback: a stop whose event was lost is swept above."""
+        logger.warning(f"BPF event buffer dropped {lost} event(s) on cpu {cpu}")
+
+    def _log_possible_miss(self, pid: int, comm: str) -> None:
+        """Log an exec that is not matched but looks like a controlled app.
+
+        Matching rests on bpf_name (the process name).  When the real process name
+        differs from what was configured, the app silently escapes control; this
+        names the process so bpf_name can be corrected.  Rate-limited per app/comm.
+        """
+        if not self._near_miss_tokens:
+            return
+        tokens = self._read_proc_cmdline(pid)
+        hay = " ".join([comm.lower()] + [os.path.basename(t).lower() for t in tokens[:4]])
+        for token, app_name in self._near_miss_tokens.items():
+            if token not in hay:
+                continue
+            now = time.monotonic()
+            key = (app_name, comm)
+            if now - self._near_miss_seen.get(key, -3600.0) < 60.0:
+                return
+            self._near_miss_seen[key] = now
+            logger.info(
+                "Possible missed launch of '%s': pid=%s comm='%s' cmdline=%s looks like it ('%s') "
+                "but matches none of its bpf_name %s; add the real process name to bpf_name",
+                app_name, pid, comm, tokens[:4], token,
+                (self._app_executables.get(app_name) or []))
+            return
 
     def _read_proc_cmdline(self, pid: int) -> list[str]:
         """Read full cmdline argv from /proc/<pid>/cmdline."""
@@ -325,20 +502,30 @@ class AppIntercept(metaclass=SingletonMeta):
 
         return False, ""
 
-    def _handle_launch_event(self, pid: int, comm: str, filename: str, app_name: str) -> None:
-        """Handle a launch after app mapping and instance checks succeed."""
+    def _handle_launch_event(self, pid: int, comm: str, filename: str, app_name: str,
+                             kernel_held: bool = False) -> bool:
+        """Handle a launch after app mapping and instance checks succeed.
+
+        ``kernel_held``: the kernel already SIGSTOPped this task (bpf_event.c).
+        Returns True when the task is now owned here -- queued, or resumed by
+        :meth:`handle_monitored_app` -- and False when the caller must let a
+        kernel-held task go.
+        """
         app_data = self._app_map_index.get(app_name.lower())
         if not app_data:
             logger.warning(
                 "Matched app '%s' but no controlled-app DB entry found; skip pid=%s",
                 app_name, pid,
             )
-            return
+            return False
 
         app_id = app_data.get('app_id', '')
         app_priority = app_data.get('priority', 'low')
+        held = False  # True once the task is queued or resumed by handle_monitored_app
         logger.debug(f"launch: app_id={app_id}, app_name={app_name}, comm={comm}, filename={filename}")
         self.monitored_app_launched[pid] = (app_id, app_name, comm, filename)
+        system_critical = self._system_critical.is_set()
+        action = "allowed (system not critical)"
 
         # Track this PID under its app and decide whether we
         # should emit a "running" notification.  Only the first
@@ -350,6 +537,7 @@ class AppIntercept(metaclass=SingletonMeta):
         live_pids.add(pid)
 
         if app_priority.lower() == "critical":
+            action = "exempt (critical priority, never held)"
             app_utils.adjust_oom_priority(app_id, app_name, app_priority, app_data['cmdline'])
             if is_first_live_pid:
                 app_utils.callback_manager.send_callback_notification({
@@ -364,12 +552,19 @@ class AppIntercept(metaclass=SingletonMeta):
             # is allowed to start freely, avoiding the collateral
             # "Stopped" visible to the user that the previous
             # always-SIGSTOP pattern caused.
-            if self._system_critical.is_set():
-                try:
-                    os.kill(pid, signal.SIGSTOP)
-                except OSError as e:
-                    logger.debug(f"SIGSTOP failed for PID {pid}: {e}")
-                self.handle_monitored_app(pid, comm, filename, app_name, app_id)
+            if self._system_critical.is_set() or kernel_held:
+                # A kernel-held task is already stopped.  If the system recovered
+                # since, handle_monitored_app sees that and resumes it.
+                if kernel_held:
+                    action = "stopped in the kernel at exec"
+                else:
+                    action = "stopped from user space"
+                    try:
+                        os.kill(pid, signal.SIGSTOP)
+                    except OSError as e:
+                        action = f"SIGSTOP failed ({e})"
+                held = self.handle_monitored_app(pid, comm, filename, app_name, app_id)
+                action += " -> queued/resumed" if held else " -> NOT held"
             else:
                 # System is not under critical pressure: let the app run.
                 logger.debug("System not critical, allowing '%s' (PID: %s) to run freely", app_name, pid)
@@ -381,6 +576,12 @@ class AppIntercept(metaclass=SingletonMeta):
                         'purpose': "app"
                     }, True)
         self.mark_process_handled(pid)
+        logger.info(
+            "Launch decision: app='%s' priority=%s pid=%s comm='%s' system_critical=%s "
+            "kernel_held=%s mode=%s -> %s",
+            app_name, app_priority, pid, comm, system_critical, kernel_held,
+            self._app_match_cfg.get(app_name.lower(), {}).get('mode', 'aggregate'), action)
+        return held
 
     def get_main_process(self, comm: str, filename: str) -> tuple[bool, str]:
         """Check whether this execve event is the main process of a monitored app.
@@ -495,39 +696,21 @@ class AppIntercept(metaclass=SingletonMeta):
         pid = event.pid
         type = event.type
 
-        if type == 0:  # launch-enter event
-            comm_lower = comm.lower()
-            filename_lower = filename.lower()
-            # Fast pre-filter: skip the vast majority of unrelated BPF exec events
-            # without entering get_main_process at all.
-            if not (comm_lower in self._comm_to_app or
-                    any(c in filename_lower or c in comm_lower
-                        for c in self._quick_filter)):
-                return
-
-        elif type == 1:  # exec-complete event (launch decisions happen here)
-            cmdline_tokens = self._read_proc_cmdline(pid)
-            cmdline_pretty = " ".join(cmdline_tokens) if cmdline_tokens else "<unavailable>"
-
-            # Prevent processing the same process tree more than once
-            if self.is_process_handled(pid):
-                return
-
-            is_main_process, app_name = self._resolve_main_process_for_exec_event(pid, comm, filename)
-            if not is_main_process:
-                return
-
-            logger.debug(f"Is this filename main process? {is_main_process}, app_name={app_name}")
-
-            matched, reason = self._is_event_instance_match(pid, app_name, filename)
-            if not matched:
-                logger.debug(
-                    "Skip launch event: app='%s' pid=%s comm=%s filename=%s reason=%s",
-                    app_name, pid, comm, filename, reason,
-                )
-                return
-
-            self._handle_launch_event(pid, comm, filename, app_name)
+        if type == 1:  # exec-complete event (launch decisions happen here)
+            kernel_held = bool(event.held)
+            owned = False
+            try:
+                owned = self._on_exec_event(pid, comm, filename, kernel_held)
+            except Exception as e:
+                logger.error(f"Error handling exec event for PID {pid} ({comm}): {e}", exc_info=True)
+            finally:
+                if kernel_held:
+                    # The kernel stopped this task before we had a say.  Unless we
+                    # took it over (queued it), it must not stay stopped.
+                    if owned:
+                        self._ack_hold(pid)
+                    else:
+                        self._release_kernel_hold(pid, f"not held ({comm})")
 
         elif type == 2:  # exit event
             if pid not in self.monitored_app_launched:
@@ -544,6 +727,31 @@ class AppIntercept(metaclass=SingletonMeta):
             self.pending_exit_events[pid] = timer
             timer.start()
 
+    def _on_exec_event(self, pid: int, comm: str, filename: str, kernel_held: bool) -> bool:
+        """Decide an exec-complete event.  True if a kernel-held task is now ours to keep."""
+        is_main_process, app_name = self._resolve_main_process_for_exec_event(pid, comm, filename)
+        if not is_main_process:
+            self._log_possible_miss(pid, comm)
+            return False
+
+        # Prevent processing the same process tree more than once
+        if self.is_process_handled(pid):
+            logger.info(
+                "Exec of app '%s' ignored: pid=%s comm='%s' is, or descends from, a process already handled",
+                app_name, pid, comm)
+            return False
+
+        logger.debug(f"Is this filename main process? {is_main_process}, app_name={app_name}")
+
+        matched, reason = self._is_event_instance_match(pid, app_name, filename)
+        if not matched:
+            logger.debug(
+                "Skip launch event: app='%s' pid=%s comm=%s filename=%s reason=%s",
+                app_name, pid, comm, filename, reason,
+            )
+            return False
+
+        return self._handle_launch_event(pid, comm, filename, app_name, kernel_held)
 
     def is_process_handled(self, pid: int) -> bool:
         """Return True if this process (or a parent) has already been handled."""
@@ -561,20 +769,23 @@ class AppIntercept(metaclass=SingletonMeta):
         """Mark a process as handled."""
         self.handled_processes.add(pid)
 
-    def handle_monitored_app(self, pid: int, comm: str, filename: str, app_name: str, app_id: str) -> None:
+    def handle_monitored_app(self, pid: int, comm: str, filename: str, app_name: str, app_id: str) -> bool:
         """Handle a low-priority app that was launched while the system is under critical pressure.
 
-        This method is only called from print_event when _system_critical is set,
-        meaning SIGSTOP has already been issued.  It re-checks the event in case
-        the system recovered between the SIGSTOP and this point; if so, it issues
-        SIGCONT and lets the app run.  Otherwise it queues the app for deferred
-        resumption.
+        Called with the task already stopped -- by the kernel (bpf_event.c) or by
+        a SIGSTOP from :meth:`_handle_launch_event`.  It re-checks the critical
+        flag in case the system recovered since; if so, it issues SIGCONT and lets
+        the app run.  Otherwise it queues the app for deferred resumption.
+
+        Returns True when the task has been taken care of (resumed or queued) and
+        False when it could not be; the caller then lets it go rather than leave
+        it stopped.
         """
         logger.debug(f"Detected monitored app '{app_name}' (PID: {pid}, COMM: {comm}, FILE: {filename}, app_id: {app_id})")
 
         try:
             # Re-check the critical flag: the monitor may have transitioned out
-            # of critical between the SIGSTOP in print_event and here.
+            # of critical since the task was stopped.
             if not self._system_critical.is_set():
                 logger.info(f"System recovered before handling {app_name} (PID: {pid}), resuming")
                 os.kill(pid, signal.SIGCONT)
@@ -584,20 +795,65 @@ class AppIntercept(metaclass=SingletonMeta):
                     'status': "running",
                     'purpose': "app"
                 }, True)
-            else:
-                logger.info(f"System resources busy, skipping relaunch of {app_name}")
-                app_utils.callback_manager.send_callback_notification({
-                    'app_id': app_id,
-                    'app_name': app_name,
-                    'status': "pending",
-                    'purpose': "app"
-                }, True)
-                app_utils.update_app_status(app_id, "pending")
-                self.app_pending_queue.put(
-                    {"pid": pid, "comm": comm, "filename": filename, "app_name": app_name, "app_id": app_id})
+                return True
+
+            # The start time pins the entry to this very process: the queue is
+            # drained later, by which time the pid may be gone or recycled.
+            start_time = proc_start_time(pid)
+            if start_time is None:
+                logger.info(f"{app_name} (PID: {pid}) exited before it could be held")
+                return False
+
+            logger.info(f"System resources busy, skipping relaunch of {app_name}")
+            app_utils.callback_manager.send_callback_notification({
+                'app_id': app_id,
+                'app_name': app_name,
+                'status': "pending",
+                'purpose': "app"
+            }, True)
+            app_utils.update_app_status(app_id, "pending")
+            self.app_pending_queue.put(
+                {"pid": pid, "start_time": start_time, "comm": comm, "filename": filename,
+                 "app_name": app_name, "app_id": app_id})
+            Thread(target=self._warn_if_start_timeout, args=(pid, app_name), daemon=True).start()
+            return True
 
         except Exception as e:
             logger.error(f"Error handling {app_name} (PID: {pid}): {str(e)}", exc_info=True)
+            try:
+                os.kill(pid, signal.SIGCONT)  # never leave it stopped without a record
+            except OSError:
+                pass
+            return False
+
+    @staticmethod
+    def _warn_if_start_timeout(pid: int, app_name: str) -> None:
+        """Warn when a held app is a systemd service that is still starting and has a start timeout.
+
+        A stopped service never reports ready, so systemd may kill it when its
+        TimeoutStartSec runs out.  Holding it is still what the policy asks for,
+        so this only tells the user why such an app might vanish.  Best effort.
+        """
+        try:
+            with open(f"/proc/{pid}/cgroup") as f:
+                path = f.read().strip().rsplit("::", 1)[-1]
+            unit = os.path.basename(path.rstrip("/"))
+            if not path.startswith("/system.slice/") or not unit.endswith(".service"):
+                return
+            out = subprocess.run(
+                ["systemctl", "show", "-p", "Type", "-p", "ActiveState", "-p", "TimeoutStartUSec", unit],
+                capture_output=True, text=True, timeout=3, check=False).stdout
+            props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        except Exception as e:
+            logger.debug(f"Start-timeout check skipped for {app_name} (PID {pid}): {e}")
+            return
+        if (props.get("ActiveState") == "activating"
+                and props.get("Type") in {"notify", "notify-reload", "forking", "dbus", "oneshot"}
+                and props.get("TimeoutStartUSec", "infinity") != "infinity"):
+            logger.warning(
+                "App '%s' is held while its service %s is still starting (Type=%s, start timeout %s); "
+                "systemd may terminate it before the system pressure drops and it can be resumed.",
+                app_name, unit, props.get("Type"), props.get("TimeoutStartUSec"))
 
     def add_to_monitorlist(self, app_names: Union[str, List[str]]) -> None:
         """Add one or more applications to the monitor list (supports batch operations)."""
@@ -829,13 +1085,15 @@ if __name__ == "__main__":
     bpf_monitor.add_to_monitorlist("firefox")
     bpf_monitor.add_to_monitorlist("Calculator")
 
-    bpf_monitor.bpf["events"].open_perf_buffer(bpf_monitor.print_event)
+    bpf_monitor.bpf["events"].open_perf_buffer(bpf_monitor.print_event, lost_cb=bpf_monitor.on_events_lost)
     logger.debug(f"Monitoring execve() for: {', '.join(bpf_monitor.get_monitored_apps())}")
 
     while True:
         try:
             bpf_monitor.bpf.perf_buffer_poll(timeout=100)
+            bpf_monitor.sweep_orphan_holds()
         except KeyboardInterrupt:
+            bpf_monitor.disable_kernel_hold()
             logger.debug("Exiting app-intercept poll loop")
             break
         except Exception as e:

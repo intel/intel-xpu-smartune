@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 from collections import OrderedDict
 from controller.app_intercept import AppIntercept
+from controller.process_control import is_same_process
 
 from utils.logger import get_logger
 logger = get_logger(__name__)
@@ -762,18 +763,24 @@ class TopConsumerPrefetcher:
 
 
 class MaxPriorityQueue:
+    """Priority queue of held apps, safe across the handle loop (put), the monitor
+    loop (get) and API threads (remove_if): a lost entry is an app stopped forever."""
+
     def __init__(self):
         self._queue = queue.PriorityQueue()
         self._index = 0  # tie-breaker for equal-priority items
+        self._lock = threading.Lock()
 
     def put(self, item):
         # Negate priority to implement max-heap ordering.
         priority = -item[1]
-        heapq.heappush(self._queue.queue, (priority, self._index, item))
-        self._index += 1
+        with self._lock:
+            heapq.heappush(self._queue.queue, (priority, self._index, item))
+            self._index += 1
 
     def get(self):
-        return heapq.heappop(self._queue.queue)[-1]
+        with self._lock:
+            return heapq.heappop(self._queue.queue)[-1]
 
     def remove_if(self, condition_func):
         """
@@ -784,14 +791,15 @@ class MaxPriorityQueue:
         removed_items = []
         new_queue = []
 
-        for priority, idx, item in self._queue.queue:
-            if condition_func(item):
-                removed_items.append(item)
-            else:
-                new_queue.append((priority, idx, item))
+        with self._lock:
+            for priority, idx, item in self._queue.queue:
+                if condition_func(item):
+                    removed_items.append(item)
+                else:
+                    new_queue.append((priority, idx, item))
 
-        self._queue.queue = new_queue
-        heapq.heapify(self._queue.queue)  # restore heap invariant
+            self._queue.queue = new_queue
+            heapq.heapify(self._queue.queue)  # restore heap invariant
         return removed_items
 
     def empty(self):
@@ -800,12 +808,24 @@ class MaxPriorityQueue:
 
     def __str__(self):
         # Display highest-priority items first.
-        items = sorted(((-priority, data) for priority, _, data in self._queue.queue), reverse=True)
+        with self._lock:
+            items = sorted(((-priority, data) for priority, _, data in self._queue.queue), reverse=True)
         return str([(k, v) for (_, (k, v)) in items])
 
     def __len__(self):
         """Return the current number of items in the queue."""
         return len(self._queue.queue)
+
+
+def _held_app_alive(app_data: dict) -> bool:
+    """True if the process held for ``app_data`` is still the one we stopped.
+
+    A held app can die (killed, OOM, its service timed out) while queued, and its
+    pid can then be handed to an unrelated process; signalling that pid would
+    resume, or kill, the wrong one.  Entries without a recorded start time (not
+    produced by the intercept any more) cannot be vouched for and count as gone.
+    """
+    return is_same_process(app_data.get('pid'), app_data.get('start_time'))
 
 
 def _split_proportionally(total_budget, all_ids: list, per_cg_usage: dict) -> dict:
@@ -1483,19 +1503,35 @@ class DynamicBalancer:
         """Pop one pending app off ``app_priority_queue`` and resume it:
         emit SIGCONT, flip DB status to "running", broadcast the SSE
         callback, then reset loop state.
+
+        Entries whose process has exited (or whose pid was recycled) while held
+        are dropped without a signal and the next one is tried; the intercept has
+        already reported such an app as stopped.
         """
-        app_data, priority = self.app_priority_queue.get()
-        logger.info(
-            f"Starting app: {app_data['app_name']} (PID: {app_data['pid']}, Priority: {priority})")
-        os.kill(app_data['pid'], signal.SIGCONT)
-        app_utils.update_app_status(app_data['app_id'], "running")
-        app_utils.callback_manager.send_callback_notification({
-            'app_id': app_data['app_id'],
-            'app_name': app_data['app_name'],
-            'status': "running",
-            'purpose': "app"
-        }, True)
-        state.reset()
+        try:
+            while not self.app_priority_queue.empty():
+                app_data, priority = self.app_priority_queue.get()
+                if not _held_app_alive(app_data):
+                    logger.info(
+                        f"Held app {app_data['app_name']} (PID: {app_data['pid']}) is gone; "
+                        f"dropping it from the pending queue")
+                    continue
+                logger.info(
+                    f"Starting app: {app_data['app_name']} (PID: {app_data['pid']}, Priority: {priority})")
+                try:
+                    os.kill(app_data['pid'], signal.SIGCONT)
+                except ProcessLookupError:
+                    continue  # exited between the check and the signal
+                app_utils.update_app_status(app_data['app_id'], "running")
+                app_utils.callback_manager.send_callback_notification({
+                    'app_id': app_data['app_id'],
+                    'app_name': app_data['app_name'],
+                    'status': "running",
+                    'purpose': "app"
+                }, True)
+                break
+        finally:
+            state.reset()
 
     def _drop_excluded_candidates(self, apps: list) -> list:
         """Remove candidates the user opted out of auto-limiting.
@@ -2377,6 +2413,7 @@ class DynamicBalancer:
     def _run_handle_loop(self):
         logger.info("Resource handle service is wait for processing")
         while self.is_running:
+            coming_app = None
             try:
                 coming_app = self.bpf_monitor.app_pending_queue.get(block=True, timeout=5)
                 logger.debug(f"_run_handle_loop: Processing app {coming_app}")
@@ -2392,6 +2429,12 @@ class DynamicBalancer:
             except queue.Empty:
                 continue
             except Exception as exc:
+                if not self.is_running and coming_app is None:
+                    # Shutdown closed the queue under a get() that was still waiting
+                    # (shutdown only waits 1s for this thread, get() up to 5s). Nothing
+                    # was taken off the queue, so nothing is lost: just stop.
+                    logger.debug("Handle loop stopping: pending queue closed on shutdown (%s)", exc)
+                    break
                 logger.error("Resource handle loop failed: %s", exc, exc_info=True)
                 time.sleep(2)
         logger.debug("Exiting _run_handle_loop")
@@ -2399,7 +2442,8 @@ class DynamicBalancer:
     def _run_app_intercept_loop(self):
         logger.info("Resource app intercept service is wait for processing")
 
-        self.bpf_monitor.bpf["events"].open_perf_buffer(self.bpf_monitor.print_event)
+        self.bpf_monitor.bpf["events"].open_perf_buffer(
+            self.bpf_monitor.print_event, lost_cb=self.bpf_monitor.on_events_lost)
 
         monitor_apps = app_utils.get_controlled_apps()
 
@@ -2417,6 +2461,7 @@ class DynamicBalancer:
         while self.is_running:
             try:
                 self.bpf_monitor.bpf.perf_buffer_poll(timeout=100)
+                self.bpf_monitor.sweep_orphan_holds()
             except KeyboardInterrupt:
                 logger.debug("Exiting...")
                 break
@@ -3506,7 +3551,8 @@ class DynamicBalancer:
         for item in removed_items:
             data, _ = item
             pid = data.get('pid')
-            if pid:
+            # Never SIGKILL a pid we cannot vouch for: it may have been recycled.
+            if pid and _held_app_alive(data):
                 try:
                     os.kill(pid, signal.SIGKILL)
                     killed = True
@@ -5019,6 +5065,10 @@ class DynamicBalancer:
             return
         self.is_running = False
 
+        # Stop the kernel from holding new launches before anything else winds
+        # down: nothing will be left running to resume them.
+        self._disable_kernel_hold()
+
         self.restore_all_limited_apps_resources()
         self._restore_affinity_on_exit()
         self.restore_freq(trigger="shutdown")
@@ -5033,8 +5083,19 @@ class DynamicBalancer:
             self.handle_thread.join(timeout=1)
         if hasattr(self, "app_intercept_thread"):
             self.app_intercept_thread.join(timeout=1)
+        self._disable_kernel_hold()  # whatever the intercept thread stopped on its way out
         self._resume_held_apps_on_exit()
         logger.info("Service stopped; all threads have exited")
+
+    def _disable_kernel_hold(self) -> None:
+        """Disarm the in-kernel launch hold and resume what it still holds."""
+        disable = getattr(self.bpf_monitor, "disable_kernel_hold", None)
+        if disable is None:
+            return
+        try:
+            disable()
+        except Exception as exc:
+            logger.warning(f"Could not release kernel-held launches: {exc}")
 
     def _restore_affinity_on_exit(self) -> None:
         """Unpin every app this service bound to cores, recording each one."""
@@ -5081,6 +5142,8 @@ class DynamicBalancer:
             app_data, _priority = self.app_priority_queue.get()
             held.append(app_data)
         for app_data in held:
+            if not _held_app_alive(app_data):
+                continue  # gone, or its pid now belongs to someone else
             try:
                 os.kill(app_data['pid'], signal.SIGCONT)
                 logger.info(f"Resumed held app on exit: {app_data['app_name']} (PID: {app_data['pid']})")

@@ -1283,6 +1283,72 @@ class AutoToManualScopeTests(unittest.TestCase):
         self.assertEqual(rows[0]['limit_status'], 'Limited')
         self.assertEqual((summary, runtime), ('Limited', 'Running'))
 
+    def test_every_matched_process_in_a_shared_cgroup_is_listed_under_its_own_name(self):
+        """A launcher and its child under two configured names share one session scope.
+
+        The row lists both matched processes (not the unrelated scope members), and the
+        representative PID is a process of the row's own name, so name and PID agree.
+        """
+        cmdlines = {201: 'gnai-claude --wrap', 202: 'claude --verbose',
+                    203: 'gnai-claude --wrap', 204: 'claude --verbose', 150: 'sshd: user'}
+        with mock.patch.object(
+                balance_service_mod, 'get_app_processes_for_app',
+                side_effect=lambda name, **_: {
+                    'claude': [202, 204], 'gnai-claude': [201, 203],
+                }.get(name, [])), \
+                mock.patch.object(balance_service_mod, '_runtime_status_for_pid', return_value='Running'), \
+                mock.patch.object(balance_service_mod, '_cgroup_for_pid', return_value='session-1.scope'), \
+                mock.patch.object(balance_service_mod, '_exact_cgroup_member_pids',
+                                  return_value=[150, 201, 202, 203, 204]), \
+                mock.patch.object(balance_service_mod, '_process_name_for_pid',
+                                  side_effect=lambda pid, fallback: fallback), \
+                mock.patch.object(balance_service_mod, '_cmdline_for_pid',
+                                  side_effect=lambda pid, fallback: cmdlines[pid]):
+            rows, _, _ = balance_service_mod._build_process_scope_snapshot(
+                app_id='claude.id',
+                app_name='claude',
+                process_names=['claude', 'gnai-claude'],
+                app_status='running',
+                limited_pid_snapshot=[],
+                limited_cgroup_snapshot=[],
+            )
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['process_name'], 'claude')
+        self.assertEqual(rows[0]['pid'], 202)
+        self.assertEqual(rows[0]['cmdline'], 'claude --verbose')
+        self.assertEqual(rows[0]['app_processes'], [
+            {'pid': 201, 'process_name': 'gnai-claude', 'cmdline': 'gnai-claude --wrap'},
+            {'pid': 202, 'process_name': 'claude', 'cmdline': 'claude --verbose'},
+            {'pid': 203, 'process_name': 'gnai-claude', 'cmdline': 'gnai-claude --wrap'},
+            {'pid': 204, 'process_name': 'claude', 'cmdline': 'claude --verbose'},
+        ])
+        self.assertEqual([p['pid'] for p in rows[0]['scope_processes']], [150, 201, 202, 203, 204])
+
+    def test_every_name_in_a_limited_shared_cgroup_is_locked(self):
+        """Both names sharing a limited cgroup are locked, not just the row's label."""
+        service = mock.Mock()
+        service.get_limit_snapshot.return_value = {
+            'limited': True, 'pids': [202], 'cgroups': ['session-1.scope'], 'limited_at': 1.0,
+        }
+        rows = [
+            {'process_name': 'claude', 'limit_status': 'Limited', 'app_processes': [
+                {'pid': 201, 'process_name': 'gnai-claude'},
+                {'pid': 202, 'process_name': 'claude'},
+            ]},
+            {'process_name': 'helper', 'limit_status': 'Not Limited', 'app_processes': [
+                {'pid': 301, 'process_name': 'helper'},
+            ]},
+        ]
+        with mock.patch.object(balance_service_mod, '_service', service), \
+                mock.patch.object(balance_service_mod, 'AIAppPriority'), \
+                mock.patch.object(balance_service_mod, '_build_process_scope_snapshot',
+                                  return_value=(rows, 'Partial Limited', 'Running')):
+            names = balance_service_mod._limited_process_names_for_app(
+                'claude.id', {'name': 'claude', 'process_names': ['claude', 'gnai-claude', 'helper']})
+
+        self.assertEqual(names, {'claude', 'gnai-claude'})
+
     def test_scope_member_with_an_older_pid_does_not_replace_matched_representative(self):
         with mock.patch.object(
                 balance_service_mod, 'get_app_processes_for_app', return_value=[197]), \

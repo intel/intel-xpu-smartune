@@ -700,6 +700,9 @@ export interface ProcessStatusRow {
   pid?: number | null
   process_name: string
   cmdline?: string
+  // Processes the app's identity matched in this cgroup, each under the configured
+  // name it matched; scope_processes is every member of the cgroup.
+  app_processes?: ScopeProcess[]
   scope_processes?: ScopeProcess[]
   cgroup?: string
   runtime_status: 'Running' | 'Stopped' | 'Pending'

@@ -556,6 +556,28 @@ const AUTO_LIMIT_EXCLUSION_HINT =
   'Restored apps stay excluded from auto-limiting until you clear them under ' +
   'Balancer → Application Control Center → Excluded (also cleared on Smartune restart).'
 
+// The processes an instance row lists one per line: the ones the app's identity matched
+// in that cgroup, or the row itself when the backend sent none (stopped placeholders and
+// auto-limited apps that were never registered). Beyond the cap the rest go in a tooltip.
+const MAX_PROCESS_LINES = 5
+const PROCESS_LINE_STYLE: React.CSSProperties = {
+  height: 22,
+  lineHeight: '22px',
+  overflow: 'hidden',
+  whiteSpace: 'nowrap',
+  textOverflow: 'ellipsis',
+}
+
+function rowProcesses(row: ProcessStatusRow): ProcessStatusRow[] {
+  const processes = row.app_processes ?? []
+  return processes.length > 0 ? processes.map((process) => ({ ...row, ...process })) : [row]
+}
+
+function splitProcessLines(row: ProcessStatusRow): { shown: ProcessStatusRow[]; hidden: ProcessStatusRow[] } {
+  const processes = rowProcesses(row)
+  return { shown: processes.slice(0, MAX_PROCESS_LINES), hidden: processes.slice(MAX_PROCESS_LINES) }
+}
+
 function deriveDisplayProcessName(row: ProcessStatusRow): string {
   const rawName = (row.process_name || '').trim()
   const cmdline = (row.cmdline || '').trim()
@@ -1798,12 +1820,32 @@ export default function Balance({
       dataIndex: 'process_name',
       key: 'process_name',
       width: 200,
-      render: (_name: string, row) => (
-        <Text style={{ color: COLORS.text }}>
-          {deriveDisplayProcessName(row)}
-          {row.pid ? <Text style={{ color: COLORS.textMuted }}>{` · PID ${row.pid}`}</Text> : ''}
-        </Text>
-      ),
+      render: (_name: string, row) => {
+        const { shown, hidden } = splitProcessLines(row)
+        return (
+          <div>
+            {shown.map((process) => (
+              <div key={process.pid ?? process.key} style={PROCESS_LINE_STYLE}>
+                <Text style={{ color: COLORS.text }}>
+                  {deriveDisplayProcessName(process)}
+                  {process.pid ? <Text style={{ color: COLORS.textMuted }}>{` · PID ${process.pid}`}</Text> : ''}
+                </Text>
+              </div>
+            ))}
+            {hidden.length > 0 && (
+              <div style={PROCESS_LINE_STYLE}>
+                <Tooltip
+                  title={hidden
+                    .map((process) => `${deriveDisplayProcessName(process)} (PID ${process.pid ?? '—'})`)
+                    .join(', ')}
+                >
+                  <Text style={{ color: COLORS.textMuted, fontSize: 12 }}>{`+${hidden.length} more`}</Text>
+                </Tooltip>
+              </div>
+            )}
+          </div>
+        )
+      },
     },
     {
       title: 'Command',
@@ -1811,14 +1853,25 @@ export default function Balance({
       key: 'cmdline',
       width: 280,
       ellipsis: true,
-      render: (cmdline: string) => {
-        const label = (cmdline || '').trim() || 'Not set'
+      render: (_cmdline: string, row) => {
+        const { shown, hidden } = splitProcessLines(row)
         return (
-          <Tooltip title={label}>
-            <Text style={{ color: COLORS.textMuted, fontSize: 12, fontFamily: 'monospace' }} ellipsis>
-              {label}
-            </Text>
-          </Tooltip>
+          <div>
+            {shown.map((process) => {
+              const label = (process.cmdline || '').trim() || 'Not set'
+              return (
+                <div key={process.pid ?? process.key} style={PROCESS_LINE_STYLE}>
+                  <Tooltip title={label}>
+                    <Text style={{ color: COLORS.textMuted, fontSize: 12, fontFamily: 'monospace' }}>
+                      {label}
+                    </Text>
+                  </Tooltip>
+                </div>
+              )
+            })}
+            {/* Keeps each command level with its process name in the column beside it. */}
+            {hidden.length > 0 && <div style={PROCESS_LINE_STYLE} />}
+          </div>
         )
       },
     },
@@ -1921,9 +1974,10 @@ export default function Balance({
     for (const row of (limitDialog.app.process_status_rows ?? [])) {
       const cgroup = (row.cgroup || '').trim()
       if (!cgroup || !selectedSet.has(cgroup)) continue
-      const name = deriveDisplayProcessName(row)
       if (!namesByCgroup.has(cgroup)) namesByCgroup.set(cgroup, new Set())
-      namesByCgroup.get(cgroup)!.add(name)
+      for (const process of rowProcesses(row)) {
+        namesByCgroup.get(cgroup)!.add(deriveDisplayProcessName(process))
+      }
     }
 
     return selectedDialogCgroups.map((cgroupId) => ({

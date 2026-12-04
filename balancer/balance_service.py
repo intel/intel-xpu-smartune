@@ -459,6 +459,9 @@ def _build_process_scope_snapshot(
     query_names = configured_names or [app_name, os.path.basename(app_id)]
     by_cgroup: dict[str, list[int]] = {}
     display_name_by_cgroup: dict[str, str] = {}
+    # The configured name each PID matched first, so every identity-matched process can
+    # be listed under its own name rather than the row's.
+    matched_name_by_pid: dict[int, str] = {}
     matched_names: set[str] = set()
     for query_name in dict.fromkeys(name for name in query_names if name):
         pids = get_app_processes_for_app(query_name, app_id=app_id, app_name=app_name)
@@ -469,17 +472,24 @@ def _build_process_scope_snapshot(
             cgroup_id = _cgroup_for_pid(pid, app_scope)
             by_cgroup.setdefault(cgroup_id, []).append(pid)
             display_name_by_cgroup.setdefault(cgroup_id, query_name)
+            matched_name_by_pid.setdefault(pid, query_name)
 
     for cgroup_id, cg_pids in sorted(by_cgroup.items()):
+        display_name = display_name_by_cgroup[cgroup_id]
+        app_pids = sorted(set(cg_pids))
         # Preserve an identity-matched PID as the row representative. A session scope
         # can also contain sshd, a shell and its launcher; sorting all scope members and
         # picking the smallest PID would display sshd as the controlled application.
-        representative_pid = min(cg_pids)
-        scope_pids = sorted(set(cg_pids))
+        # Take it from the PIDs of the row's own name, so the name and PID shown
+        # together belong to the same process when several names share a cgroup.
+        representative_pid = min(
+            (pid for pid in app_pids if matched_name_by_pid.get(pid) == display_name),
+            default=app_pids[0],
+        )
         # Name matching identifies the app, but a scope can also contain its workers
         # and child processes. Include every still-live process from this exact scope.
         scope_member_pids = [
-            pid for pid in _exact_cgroup_member_pids(scope_pids[0], cgroup_id)
+            pid for pid in _exact_cgroup_member_pids(app_pids[0], cgroup_id)
             if _runtime_status_for_pid(pid) == "Running"
             and _cgroup_for_pid(pid, app_scope) == cgroup_id
         ]
@@ -499,11 +509,18 @@ def _build_process_scope_snapshot(
         rows.append({
             "key": f"{app_id}:{cgroup_id}",
             "pid": representative_pid,
-            "process_name": display_name_by_cgroup[cgroup_id],
+            "process_name": display_name,
             "cmdline": _cmdline_for_pid(representative_pid, app_cmdline),
+            # Only the processes the app's identity matched, each under the configured
+            # name it matched; scope_processes below is every member of the cgroup.
+            "app_processes": [{
+                "pid": pid,
+                "process_name": matched_name_by_pid.get(pid, display_name),
+                "cmdline": _cmdline_for_pid(pid, app_cmdline),
+            } for pid in app_pids],
             "scope_processes": [{
                 "pid": pid,
-                "process_name": _process_name_for_pid(pid, display_name_by_cgroup[cgroup_id]),
+                "process_name": _process_name_for_pid(pid, display_name),
                 "cmdline": _cmdline_for_pid(pid, app_cmdline),
             } for pid in scope_pids],
             "cgroup": cgroup_id,
@@ -1215,11 +1232,18 @@ def _limited_process_names_for_app(app_id: str, cfg_entry: dict) -> set:
         app_cmdline=cmdline,
         limited_at=snap.get('limited_at'),
     )
-    return {
-        (row.get('process_name') or '').strip()
-        for row in rows
-        if row.get('limit_status') == 'Limited' and (row.get('process_name') or '').strip()
-    }
+    # A row is one cgroup, and several configured names can share it (a launcher and
+    # its child in one session scope): every name matched in a limited cgroup is
+    # limited, not just the one the row is labelled with.
+    names = set()
+    for row in rows:
+        if row.get('limit_status') != 'Limited':
+            continue
+        for process in [row, *(row.get('app_processes') or [])]:
+            name = (process.get('process_name') or '').strip()
+            if name:
+                names.add(name)
+    return names
 
 
 @app.route('/app/set_controlled_app_processes', methods=['POST'])

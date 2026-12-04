@@ -17,7 +17,7 @@ import type { CustomTagProps } from 'rc-select/lib/BaseSelect'
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface'
 import { COLORS } from '../styles/theme'
 import { api } from '../api/client'
-import type { AppInfo, DiscoverCandidate } from '../api/types'
+import type { AppInfo, DiscoverCandidate, ProcessStatusRow } from '../api/types'
 
 const { Text, Paragraph } = Typography
 
@@ -47,6 +47,15 @@ const PRIORITY_OPTIONS = [
 // longer references it, so it could never be restored. To prune such a name, restore its
 // limit first. Saving commits through /app/set_controlled_app_processes, which rewrites
 // config.yaml, mirrors the DB metadata, and rebuilds the BPF cache.
+// Every configured name a row stands for. A row is one cgroup, and several configured
+// names can share it (a launcher and its child in one session scope); the row is labelled
+// with only the first, the rest arrive in app_processes.
+function rowProcessNames(row: ProcessStatusRow): string[] {
+  return [row.process_name, ...(row.app_processes ?? []).map((process) => process.process_name)]
+    .map((name) => (name || '').trim())
+    .filter(Boolean)
+}
+
 export function EditAppProcessesModal({ open, app, onClose, onSuccess }: Props) {
   // Program names that currently have at least one Limited instance — locked from removal.
   // Sourced from the same per-instance rows the controlled table renders, so what is locked
@@ -55,8 +64,7 @@ export function EditAppProcessesModal({ open, app, onClose, onSuccess }: Props) 
     const set = new Set<string>()
     for (const row of app?.process_status_rows ?? []) {
       if (row.limit_status === 'Limited') {
-        const name = (row.process_name || '').trim()
-        if (name) set.add(name)
+        for (const name of rowProcessNames(row)) set.add(name)
       }
     }
     return set
@@ -75,8 +83,7 @@ export function EditAppProcessesModal({ open, app, onClose, onSuccess }: Props) 
     const running = new Set<string>()
     for (const row of app?.process_status_rows ?? []) {
       if (row.runtime_status === 'Running') {
-        const name = (row.process_name || '').trim().toLowerCase()
-        if (name) running.add(name)
+        for (const name of rowProcessNames(row)) running.add(name.toLowerCase())
       }
     }
     const lockedLower = new Set(Array.from(lockedNames, (n) => n.toLowerCase()))

@@ -446,6 +446,9 @@ class ControlManager:
         self.swap.log_plan(plan)
         if not plan.should_grow:
             return plan, None
+        if self.swap._stopping.is_set():
+            logger.info("[swap] growth skipped: service is stopping")
+            return plan, None
         result = self.swap.grow(plan, dry_run=dry_run)
         if not result.ok:
             logger.warning(f"[swap] growth refused: {result.reason}")
@@ -458,7 +461,7 @@ class ControlManager:
         writes the whole file and mkswap/swapon are subprocesses, so none of
         this belongs on the tick.
         """
-        return self._executor.submit(self.ensure_swap_headroom, dry_run)
+        return self._submit_background(self.ensure_swap_headroom, dry_run)
 
     def apply_zswap(self, dry_run: bool = True) -> ActionResult:
         """Bring zswap up to the configured compressor and pool size."""
@@ -503,7 +506,7 @@ class ControlManager:
         must never run on the tick.  Same single-worker executor as growth,
         which also means growth and shrink cannot be in flight together.
         """
-        return self._executor.submit(self.shrink_swap_if_idle, dry_run)
+        return self._submit_background(self.shrink_swap_if_idle, dry_run)
 
     def freeze_cgroup(self, cgroup: str, frozen: bool) -> Tuple[bool, str]:
         """Freeze or thaw one cgroup via cgroup.freeze (manual Freeze action).
@@ -604,9 +607,34 @@ class ControlManager:
                 cpu_quota=int(cpu_quota) if cpu_quota is not None else None,
                 mem_high=int(mem_high) if mem_high is not None else None,
                 io_weight=int(io_weight) if io_weight is not None else None,
-                is_restore=False
+                is_restore=False,
+                prefer_cgroupfs=bool(kwargs.get('prefer_cgroupfs', False))
             )
         ])
+
+    def _submit_background(self, fn, *args) -> Future:
+        """Queue swap work, or hand back a cancelled future once the service is stopping."""
+        if self.swap._stopping.is_set():
+            future: Future = Future()
+            future.cancel()
+            return future
+        try:
+            return self._executor.submit(fn, *args)
+        except RuntimeError:  # executor already shut down
+            future = Future()
+            future.cancel()
+            return future
+
+    def stop_background(self) -> None:
+        """Stop queued and future background work (swap growth / shrink) at shutdown.
+
+        The executor's worker is not a daemon: the interpreter waits for it at exit,
+        so a queued idle shrink would keep running ``swapoff`` (up to 5 minutes per
+        file) after the service reported itself stopped.  A task already running
+        finishes its current step only; queued ones are dropped.
+        """
+        self.swap.request_stop()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def __del__(self):
         """Clean up the thread pool.

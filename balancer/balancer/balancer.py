@@ -39,6 +39,7 @@ import heapq
 from controller.network import NetworkController
 from controller.io import IOController
 from controller.swap import MEM_RISE_TRIGGER
+from monitor import consumer_thresholds
 from monitor.disk_pressure import media_for_disk
 
 
@@ -481,6 +482,7 @@ class _MonitorLoopState:
     network_sample_interval: float = 5.0          # network sampling interval (seconds)
     top_consume_apps: list = None
     reach_threshold: bool = False                 # some apps may have negligible resource usage; skip limiting them
+    candidate_floor_active: bool = False          # the batch leader is big: smaller candidates are held to a per-app floor
     top_source: Optional[str] = None              # channel the held batch was sampled for: "sys" | "disk_io"
     top_fetched_at: float = 0.0                   # when the held batch was sampled (batch-age guard)
     restore_pending: bool = False                 # True when there are apps waiting to be restored
@@ -525,6 +527,7 @@ class _MonitorLoopState:
         """Forget the held candidate batch and everything derived from it."""
         self.top_consume_apps = []
         self.reach_threshold = False
+        self.candidate_floor_active = False
         self.top_source = None
         self.top_fetched_at = 0.0
 
@@ -1099,6 +1102,9 @@ class DynamicBalancer:
         self.app_intercept_thread = threading.Thread(target=self._run_app_intercept_loop, daemon=True)
         self.app_intercept_thread.start()
 
+        self.held_release_thread = threading.Thread(target=self._run_held_release_loop, daemon=True)
+        self.held_release_thread.start()
+
         logger.info("Service started; worker threads are running")
 
     def _run_monitor_resource_loop(self):
@@ -1194,8 +1200,6 @@ class DynamicBalancer:
                     # launched and had held pending would stay suspended for the
                     # length of the benchmark.
                     state.prev_critical = False
-                    if not self.app_priority_queue.empty():
-                        self._drain_pending_app_queue(state)
                 else:
                     # A RISING EDGE into critical bypasses the idle_check_interval gate. This loop
                     # wakes every ~1s (see time.sleep below), so a fresh critical level -- e.g.
@@ -1499,7 +1503,131 @@ class DynamicBalancer:
                 )
                 state.drop_top_batch()
 
-    def _drain_pending_app_queue(self, state: "_MonitorLoopState") -> None:
+    def _run_held_release_loop(self):
+        """Release held launches once system pressure is no longer critical.
+
+        Its own thread, deliberately: the monitor loop runs limit writes that block
+        for tens of seconds when the user systemd bus times out (exactly when the
+        machine is under pressure), and a held app must not wait behind them. Gated
+        on system pressure alone, like the hold itself -- a busy disk does not keep
+        an app suspended. One app per second, so a burst of releases is staggered.
+        """
+        while self.is_running:
+            try:
+                if (not self.app_priority_queue.empty()
+                        and self.control_manager.current_level != "critical"):
+                    self._drain_pending_app_queue()
+            except Exception:
+                logger.error("Held-app release loop failed", exc_info=True)
+            time.sleep(1)
+
+    # After limiting a CPU/memory hog, give the limit time to bite before the next candidate
+    # on the cached top list is taken: a memory.high on a large hog needs tens of seconds of
+    # reclaim, and walking on to the next consumer meanwhile limits innocent apps (the
+    # session, the shell) for pressure the first limit is already about to remove.
+    _LIMIT_SETTLE_MIN = 5.0    # s, after the first limit of a critical episode
+    _LIMIT_BACKOFF = 3.0       # each further limit in the same episode multiplies the wait by this ...
+    _LIMIT_SETTLE_CAP = 120.0  # ... up to this many seconds: limiting on and on is not helping
+    _LIMIT_EPISODE_GAP = 300.0 # s without a new limit and the next critical is a fresh episode
+    _LIMIT_SETTLE_MAX = 90.0   # s, while a memory.high reclaim is still running
+
+    def _total_mem_gb(self) -> float:
+        return self.resource_monitor.get_total_memory() / 1024
+
+    @staticmethod
+    def _usage_of(app_info: dict):
+        process = app_info.get('process') or {}
+        return float(process.get('cpu_avg') or 0), float(process.get('mem_rss') or 0)
+
+    def _below_candidate_floor(self, app_info: dict) -> bool:
+        """True when this one candidate is not a large consumer (CPU < 25% and memory < 15% of MemTotal)."""
+        cpu, mem_gb = self._usage_of(app_info)
+        return not consumer_thresholds.is_large_consumer(cpu, mem_gb, self._total_mem_gb())
+
+    def _small_candidates_add_up(self, candidates) -> bool:
+        """Do the candidates that are not large consumers hold CPU >= 70% or memory >= 50% together?
+
+        The large ones are left out of the sum: one big hog would satisfy it alone, and every
+        small app behind it would be limited again.
+        """
+        total_gb = self._total_mem_gb()
+        small = [self._usage_of(c) for c in candidates
+                 if not consumer_thresholds.is_large_consumer(*self._usage_of(c), total_gb)]
+        return consumer_thresholds.small_consumers_add_up(small, total_gb)
+
+    def _skip_candidates_below_floor(self, state: "_MonitorLoopState") -> None:
+        """Drop small candidates from the head of the cached list.
+
+        The top-consumer list is walked one entry per critical tick, so once a big hog has
+        been limited the next entries are the session, the shell, the editor: a few hundred
+        MB each, and limiting them cannot relieve anything.  Skipping is not a limit, so it
+        neither starts the settle wait nor counts towards the back-off -- unless it empties
+        the list, in which case the next resample is deferred the same way a limit would.
+        """
+        skipped = []
+        while state.top_consume_apps and self._below_candidate_floor(state.top_consume_apps[0]):
+            skipped.append(state.top_consume_apps.pop(0))
+        for info in skipped:
+            process = info.get('process') or {}
+            logger.info(
+                "[auto-limit] skip '%s': cpu %.1f%% / mem %.2f GB is not a large consumer "
+                "(needs cpu >= %.0f%% or mem >= %.0f%% of MemTotal) and the small ones do not add up "
+                "(cpu >= %.0f%% or mem >= %.0f%%)",
+                process.get('name'), float(process.get('cpu_avg') or 0),
+                float(process.get('mem_rss') or 0),
+                consumer_thresholds.CPU_PCT, consumer_thresholds.MEM_FRACTION * 100,
+                consumer_thresholds.AGG_CPU_PCT, consumer_thresholds.AGG_MEM_FRACTION * 100)
+        if skipped and not state.top_consume_apps:
+            logger.info("[auto-limit] no remaining candidate is above the per-app floor; "
+                        "backing off before sampling again")
+            self._last_sys_limit_at = time.monotonic()
+            self._sys_limit_count = getattr(self, "_sys_limit_count", 0) + 1
+            state.drop_top_batch()
+
+    def _limit_wait_seconds(self) -> float:
+        """Minimum gap after the latest limit: 5, 15, 45, 120 s ... capped.
+
+        Every limit that is followed by yet another critical tick means the last one did
+        not bring the pressure down (memory a limit cannot reclaim, e.g. GPU-resident),
+        so the loop backs off instead of sampling top consumers and limiting apps at full
+        speed on a machine that is already critical.
+        """
+        n = max(1, getattr(self, "_sys_limit_count", 0))
+        return min(self._LIMIT_SETTLE_CAP, self._LIMIT_SETTLE_MIN * self._LIMIT_BACKOFF ** (n - 1))
+
+    def _hold_for_limit_to_settle(self) -> bool:
+        """True when this critical tick must not pick another app to limit yet.
+
+        Two reasons, both logged: the live system level is no longer critical (the tick
+        only ran because the peak latch still carried an earlier critical reading), or the
+        previous limit is still taking effect.  The candidate list is left untouched, so
+        nothing is skipped -- the next tick picks up where this one stopped.
+        """
+        now = time.monotonic()
+        reason = None
+        last = getattr(self, "_last_sys_limit_at", 0.0)
+        if last and now - last > self._LIMIT_EPISODE_GAP:
+            self._sys_limit_count = 0            # a new episode: forget the old back-off
+        if self.control_manager.current_level != "critical":
+            self._sys_limit_count = 0
+            reason = "system pressure is no longer critical"
+        elif last:
+            since = now - last
+            wait = self._limit_wait_seconds()
+            if since < wait:
+                reason = (f"previous limit applied {since:.0f}s ago; waiting {wait:.0f}s "
+                          f"before the next one ({getattr(self, '_sys_limit_count', 0)} so far "
+                          f"this episode and still critical)")
+            elif since < self._LIMIT_SETTLE_MAX and self.control_manager.controller.reclaim_in_progress():
+                reason = f"previous limit still reclaiming memory ({since:.0f}s)"
+        if reason is None:
+            return False
+        if now - getattr(self, "_last_settle_log_at", 0.0) >= 10.0:
+            self._last_settle_log_at = now
+            logger.info(f"[auto-limit] not limiting another app yet: {reason}")
+        return True
+
+    def _drain_pending_app_queue(self, state: "Optional[_MonitorLoopState]" = None) -> None:
         """Pop one pending app off ``app_priority_queue`` and resume it:
         emit SIGCONT, flip DB status to "running", broadcast the SSE
         callback, then reset loop state.
@@ -1510,14 +1638,20 @@ class DynamicBalancer:
         """
         try:
             while not self.app_priority_queue.empty():
-                app_data, priority = self.app_priority_queue.get()
+                try:
+                    app_data, priority = self.app_priority_queue.get()
+                except IndexError:
+                    break  # an API thread removed the last entry under us
                 if not _held_app_alive(app_data):
                     logger.info(
                         f"Held app {app_data['app_name']} (PID: {app_data['pid']}) is gone; "
                         f"dropping it from the pending queue")
                     continue
+                held_at = app_data.get('held_at')
+                held_for = f", held {time.time() - held_at:.1f}s" if held_at else ""
                 logger.info(
-                    f"Starting app: {app_data['app_name']} (PID: {app_data['pid']}, Priority: {priority})")
+                    f"RELEASED: '{app_data['app_name']}' (PID: {app_data['pid']}, Priority: {priority}"
+                    f"{held_for}) resumed from pending: system pressure is no longer critical")
                 try:
                     os.kill(app_data['pid'], signal.SIGCONT)
                 except ProcessLookupError:
@@ -1531,7 +1665,8 @@ class DynamicBalancer:
                 }, True)
                 break
         finally:
-            state.reset()
+            if state is not None:
+                state.reset()
 
     def _drop_excluded_candidates(self, apps: list) -> list:
         """Remove candidates the user opted out of auto-limiting.
@@ -1676,7 +1811,6 @@ class DynamicBalancer:
                 Three mutually-exclusive cases:
                     * critical system pressure — apply or refresh CPU/memory limits
                     * disk-IO stress without critical system pressure — apply or refresh I/O limits
-          * pending app launches with no critical pressure — drain queue
           * medium/low pressure with limited apps — staged restore
 
         Disk IO is handled in two stages off ``disk_level``: ``>= high`` engages the arm
@@ -1705,12 +1839,27 @@ class DynamicBalancer:
                 )
                 state.drop_top_batch()
 
+            if not handling_disk_io and self._hold_for_limit_to_settle():
+                # The previous limit is still taking effect: take no new target (and do not
+                # pay for a top-consumer sample just to throw it away), but keep the L2
+                # memory reclaim running -- that is exactly when it is needed.  The cached
+                # candidate list is left alone, so nothing is skipped.
+                state.pressure_start_time = None
+                self._tick_memory_reclaim(state)
+                return
+
             if not handling_disk_io:
                 state.pressure_start_time = None
                 if not state.top_consume_apps:
                     apps, reach_threshold = self.top_prefetcher.resolve_for_critical()
                     state.keep_top_batch(self._drop_excluded_candidates(apps),
                                          reach_threshold, channel, state.current_time)
+                    # The batch test lets a batch through on one large consumer, and every
+                    # candidate behind it used to inherit that verdict.  Small candidates are
+                    # therefore held to the per-app floor -- unless the small ones add up
+                    # (consumer_thresholds), in which case all of them are fair game.
+                    state.candidate_floor_active = bool(state.top_consume_apps) and \
+                        not self._small_candidates_add_up(state.top_consume_apps)
             else:
                 state.disk_io_not_stressed_start_time = None
                 # Serve from the prefetch cache instead of re-sampling every tick. The
@@ -1722,6 +1871,8 @@ class DynamicBalancer:
                     state.keep_top_batch(self._drop_excluded_candidates(apps),
                                          True, channel, state.current_time)
             self._refilter_held_batch(state)
+            if not handling_disk_io and state.candidate_floor_active:
+                self._skip_candidates_below_floor(state)
             if state.top_consume_apps:
                 self._update_dominant_flag_from_top(state)
 
@@ -1745,7 +1896,7 @@ class DynamicBalancer:
                                  and state.reach_threshold and should_adjust and app_id)
 
                 if can_apply and target_app and self._target_still_present(target_app, app_id):
-                    self._apply_resource_limits(
+                    applied = self._apply_resource_limits(
                         target_app,
                         app_id,
                         limit_rates,
@@ -1753,6 +1904,11 @@ class DynamicBalancer:
                         is_disk_io_stressed=handling_disk_io,
                         pressure_level=(disk_level if handling_disk_io else pressure),
                     )
+                    # Only a limit that took hold starts the settle wait: a failed one
+                    # (no unit, manual-owned cgroup) must not delay the next candidate.
+                    if applied and not handling_disk_io:
+                        self._last_sys_limit_at = time.monotonic()
+                        self._sys_limit_count = getattr(self, "_sys_limit_count", 0) + 1
 
                 if not handling_disk_io:
                     # L2 runs after L1 in the same tick, deliberately.  L1 has
@@ -1787,8 +1943,6 @@ class DynamicBalancer:
             else:
                 state.reset()
 
-        elif not self.app_priority_queue.empty() and pressure != "critical" and not is_disk_io_stressed:
-            self._drain_pending_app_queue(state)
         else:
             self._tick_separated_restore(state, pressure, is_disk_io_stressed)
 
@@ -2584,7 +2738,7 @@ class DynamicBalancer:
                 "Skipped auto limit for %s: cgroup(s) already manual-limited: %s",
                 app_name, ", ".join(manual_cgroups),
             )
-            return
+            return False
         per_cg_mem_rss = target_app.get('per_cgroup_mem_rss', {})
         per_cg_cpu = target_app.get('per_cgroup_cpu', {})
 
@@ -2617,6 +2771,7 @@ class DynamicBalancer:
                         app_id, "critical",
                         cpu_quota=cpu_dist.get(app_id, cpu_rate),
                         mem_high=mem_dist.get(app_id, mem_rate),
+                        prefer_cgroupfs=True,
                     )
                     if primary_ok:
                         resource_limited = True
@@ -2626,6 +2781,7 @@ class DynamicBalancer:
                             extra_id, "critical",
                             cpu_quota=cpu_dist.get(extra_id, cpu_rate),
                             mem_high=mem_dist.get(extra_id, mem_rate),
+                            prefer_cgroupfs=True,
                         )
                         logger.info(
                             f"{'Successfully limited' if ok else 'Failed to limit'} "
@@ -2637,6 +2793,7 @@ class DynamicBalancer:
                         "critical",
                         cpu_quota=cpu_rate,
                         mem_high=mem_rate,
+                        prefer_cgroupfs=True,
                     )
                     if auto_limit:
                         resource_limited = True
@@ -2710,6 +2867,8 @@ class DynamicBalancer:
                 'status': "limited",
                 'purpose': "app"
             }, False)
+            return True
+        return False
 
     def restore_resources(self, app_id, app_name, limit_rates, limit_parts, restore_type):
         """
@@ -5064,6 +5223,11 @@ class DynamicBalancer:
             logger.debug("Service is already stopped; no action needed")
             return
         self.is_running = False
+        # Queued swap growth/shrink must not keep the process alive after we report stopped.
+        try:
+            self.control_manager.stop_background()
+        except Exception as exc:
+            logger.warning(f"Could not stop background swap work: {exc}")
 
         # Stop the kernel from holding new launches before anything else winds
         # down: nothing will be left running to resume them.
@@ -5083,6 +5247,8 @@ class DynamicBalancer:
             self.handle_thread.join(timeout=1)
         if hasattr(self, "app_intercept_thread"):
             self.app_intercept_thread.join(timeout=1)
+        if hasattr(self, "held_release_thread"):
+            self.held_release_thread.join(timeout=1)
         self._disable_kernel_hold()  # whatever the intercept thread stopped on its way out
         self._resume_held_apps_on_exit()
         logger.info("Service stopped; all threads have exited")

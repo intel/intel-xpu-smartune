@@ -313,6 +313,32 @@ export default function App({ colorMode, onColorModeChange }: AppProps) {
     live,
   )
 
+  // A launch held back under critical pressure ("pending") and its later release must be
+  // visible wherever the user is: they just clicked the app and nothing opened. Control Center
+  // shows its own toast for these (its stream is subscribed only while that tab is open), so
+  // skip it there to avoid a double message.
+  useAppEvents(
+    useCallback(
+      (event) => {
+        if (event.purpose !== 'app' || !event.app_name) return
+        if (activeTab === 'optimizer') return
+        if (event.status === 'pending') {
+          notify.warning({
+            key: `app-pending-${event.app_id}`,
+            message: `${event.app_name} is on hold`,
+            description: 'System resources are critically busy, so this launch is pending. It will start automatically once pressure drops.',
+            duration: 8,
+          })
+        } else if (event.status === 'running') {
+          // Only close the "on hold" notice if one was shown; a normal start is not announced.
+          notify.destroy(`app-pending-${event.app_id}`)
+        }
+      },
+      [notify, activeTab],
+    ),
+    live,
+  )
+
   const handleLogout = useCallback(() => {
     clearToken()
     setAuthed(false)

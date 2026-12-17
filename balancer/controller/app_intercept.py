@@ -804,7 +804,8 @@ class AppIntercept(metaclass=SingletonMeta):
                 logger.info(f"{app_name} (PID: {pid}) exited before it could be held")
                 return False
 
-            logger.info(f"System resources busy, skipping relaunch of {app_name}")
+            logger.info(f"HELD: '{app_name}' (PID: {pid}) launch is suspended and queued as pending: "
+                        f"system pressure is critical; it is resumed once pressure leaves critical")
             app_utils.callback_manager.send_callback_notification({
                 'app_id': app_id,
                 'app_name': app_name,
@@ -814,7 +815,7 @@ class AppIntercept(metaclass=SingletonMeta):
             app_utils.update_app_status(app_id, "pending")
             self.app_pending_queue.put(
                 {"pid": pid, "start_time": start_time, "comm": comm, "filename": filename,
-                 "app_name": app_name, "app_id": app_id})
+                 "app_name": app_name, "app_id": app_id, "held_at": time.time()})
             Thread(target=self._warn_if_start_timeout, args=(pid, app_name), daemon=True).start()
             return True
 

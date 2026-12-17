@@ -82,6 +82,203 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertFalse(process_control.is_same_process(p.pid, None))
 
 
+class LimitSettleTests(unittest.TestCase):
+    """After limiting a hog, the next candidate waits for the limit to bite.
+
+    The cached top-consumer list is walked one entry per critical tick, so without this
+    a slow memory.high reclaim on the first hog sends the loop on to the session, the
+    shell, the editor -- apps that were never the problem.
+    """
+
+    def _balancer(self, level="critical", reclaiming=False, last=None):
+        b = object.__new__(DynamicBalancer)
+        b.control_manager = types.SimpleNamespace(
+            current_level=level,
+            controller=types.SimpleNamespace(reclaim_in_progress=lambda: reclaiming))
+        if last is not None:
+            b._last_sys_limit_at = last
+        return b
+
+    def _tick(self, hold):
+        b = object.__new__(DynamicBalancer)
+        b.top_prefetcher = mock.Mock()
+        b._hold_for_limit_to_settle = mock.Mock(return_value=hold)
+        b._tick_memory_reclaim = mock.Mock()
+        b._handle_critical_pressure = mock.Mock(return_value=(False, False, None, None))
+        b._refilter_held_batch = mock.Mock()
+        b._update_dominant_flag_from_top = mock.Mock()
+        b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=True)   # nothing to apply
+        state = mock.Mock()
+        state.candidate_floor_active = False
+        state.top_consume_apps = [{"app": {"id": "x"}}]
+        state.stale_top_batch_reason.return_value = None
+        b._tick_separated_policy(state, "critical", "low", True)
+        return b, state
+
+    def test_a_held_tick_takes_no_target_and_samples_nothing_but_still_reclaims(self):
+        b, state = self._tick(hold=True)
+        b._tick_memory_reclaim.assert_called_once()                # L2 keeps running
+        b.top_prefetcher.resolve_for_critical.assert_not_called()  # no wasted sampling
+        b._handle_critical_pressure.assert_not_called()
+        self.assertEqual(len(state.top_consume_apps), 1)           # candidate list untouched
+
+    def test_a_tick_that_is_not_held_picks_a_target(self):
+        b, state = self._tick(hold=False)
+        b._handle_critical_pressure.assert_called_once()
+
+    def test_first_limit_is_never_held(self):
+        self.assertFalse(self._balancer()._hold_for_limit_to_settle())
+
+    def test_live_level_below_critical_holds(self):
+        """The tick may only be running because the peak latch kept an old critical."""
+        b = self._balancer(level="high")
+        self.assertTrue(b._hold_for_limit_to_settle())
+
+    def test_holds_right_after_a_limit(self):
+        b = self._balancer(last=time.monotonic() - 3)
+        self.assertTrue(b._hold_for_limit_to_settle())
+
+    def test_holds_while_the_reclaim_is_running(self):
+        b = self._balancer(reclaiming=True, last=time.monotonic() - 30)
+        self.assertTrue(b._hold_for_limit_to_settle())
+
+    def test_wait_grows_with_each_limit_in_an_episode(self):
+        b = object.__new__(DynamicBalancer)
+        waits = []
+        for n in (1, 2, 3, 4, 5, 9):
+            b._sys_limit_count = n
+            waits.append(b._limit_wait_seconds())
+        self.assertEqual(waits, [5.0, 15.0, 45.0, 120.0, 120.0, 120.0])
+
+    def test_second_limit_waits_longer_than_the_first(self):
+        b = self._balancer(last=time.monotonic() - 10)
+        b._sys_limit_count = 1
+        self.assertFalse(b._hold_for_limit_to_settle())     # 10 s > 5 s
+        b._sys_limit_count = 2
+        self.assertTrue(b._hold_for_limit_to_settle())      # 10 s < 15 s
+
+    def test_back_off_resets_when_pressure_leaves_critical(self):
+        b = self._balancer(level="high", last=time.monotonic() - 10)
+        b._sys_limit_count = 3
+        b._hold_for_limit_to_settle()
+        self.assertEqual(b._sys_limit_count, 0)
+
+    def test_back_off_resets_for_a_new_episode(self):
+        b = self._balancer(last=time.monotonic() - 400)
+        b._sys_limit_count = 4
+        self.assertFalse(b._hold_for_limit_to_settle())
+        self.assertEqual(b._sys_limit_count, 0)
+
+    def test_goes_on_once_the_reclaim_is_done(self):
+        b = self._balancer(reclaiming=False, last=time.monotonic() - 30)
+        self.assertFalse(b._hold_for_limit_to_settle())
+
+    def test_does_not_wait_forever_for_a_reclaim(self):
+        b = self._balancer(reclaiming=True, last=time.monotonic() - 200)
+        self.assertFalse(b._hold_for_limit_to_settle())
+
+
+class CandidateFloorTests(unittest.TestCase):
+    """Each candidate on the cached top list is judged on its own usage.
+
+    The batch-level test passes the whole batch when its leader is big, so the entries
+    behind a limited hog (session, shell, editor) were limited too.
+    """
+    TOTAL_MB = 32 * 1024            # floor: 25 % cpu, or 15 % of 32 GB = 4.8 GB
+
+    def _balancer(self):
+        b = object.__new__(DynamicBalancer)
+        b.resource_monitor = types.SimpleNamespace(get_total_memory=lambda: self.TOTAL_MB)
+        return b
+
+    @staticmethod
+    def _cand(name, cpu, mem_gb):
+        return {"process": {"name": name, "cpu_avg": cpu, "mem_rss": mem_gb}}
+
+    def test_small_cpu_and_small_memory_is_below_the_floor(self):
+        self.assertTrue(self._balancer()._below_candidate_floor(self._cand("gnome-shell", 3.0, 0.3)))
+
+    def test_either_big_cpu_or_big_memory_clears_the_floor(self):
+        b = self._balancer()
+        self.assertFalse(b._below_candidate_floor(self._cand("cpu-hog", 40.0, 0.2)))
+        self.assertFalse(b._below_candidate_floor(self._cand("mem-hog", 1.0, 6.0)))
+
+    def test_exactly_at_the_floor_is_kept(self):
+        b = self._balancer()
+        self.assertFalse(b._below_candidate_floor(self._cand("edge", 25.0, 0.1)))
+        self.assertFalse(b._below_candidate_floor(self._cand("edge", 1.0, 4.8)))
+
+    def _state(self, *cands):
+        state = mock.Mock()
+        state.top_consume_apps = list(cands)
+        return state
+
+    def test_small_entries_are_skipped_and_the_next_big_one_is_kept(self):
+        b = self._balancer()
+        b._sys_limit_count = 0
+        state = self._state(self._cand("shell", 2.0, 0.3), self._cand("claude", 5.0, 0.8),
+                            self._cand("hog2", 60.0, 7.0))
+        b._skip_candidates_below_floor(state)
+        self.assertEqual([c["process"]["name"] for c in state.top_consume_apps], ["hog2"])
+        self.assertEqual(b._sys_limit_count, 0)           # skipping is not a limit
+
+    def test_nothing_left_defers_the_next_sampling(self):
+        b = self._balancer()
+        b._sys_limit_count = 0
+        state = self._state(self._cand("shell", 2.0, 0.3), self._cand("claude", 5.0, 0.8))
+        b._skip_candidates_below_floor(state)
+        self.assertEqual(state.top_consume_apps, [])
+        self.assertEqual(b._sys_limit_count, 1)
+        self.assertTrue(b._last_sys_limit_at > 0)
+        state.drop_top_batch.assert_called_once()
+
+    def _fetch_tick(self, apps):
+        b = self._balancer()
+        b._sys_limit_count = 0
+        b.control_manager = types.SimpleNamespace(current_level="critical")
+        b._hold_for_limit_to_settle = mock.Mock(return_value=False)
+        b._skip_candidates_below_floor = mock.Mock()
+        b._tick_memory_reclaim = mock.Mock()
+        b.top_prefetcher = mock.Mock()
+        b.top_prefetcher.resolve_for_critical.return_value = (apps, True)
+        b._drop_excluded_candidates = lambda a: a
+        b._refilter_held_batch = mock.Mock()
+        b._update_dominant_flag_from_top = mock.Mock()
+        b._handle_critical_pressure = mock.Mock(return_value=(False, False, None, None))
+        b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=True)
+        state = mock.Mock()
+        state.top_consume_apps = []
+        state.stale_top_batch_reason.return_value = None
+        state.keep_top_batch.side_effect = lambda a, *rest: setattr(state, "top_consume_apps", a)
+        b._tick_separated_policy(state, "critical", "low", True)
+        return b, state
+
+    def test_one_large_consumer_and_a_few_small_ones_keeps_the_floor(self):
+        b, state = self._fetch_tick([self._cand("hog", 40.0, 20.0), self._cand("a", 8.0, 1.0),
+                                     self._cand("b", 8.0, 1.0)])
+        self.assertTrue(state.candidate_floor_active)
+        b._skip_candidates_below_floor.assert_called_once()
+
+    def test_small_ones_that_add_up_lift_the_floor_even_behind_a_hog(self):
+        # five 4 GB apps = 20 GB of 32 GB: each below the per-app bar, together over 50 %.
+        smalls = [self._cand(f"s{i}", 5.0, 4.0) for i in range(4)]
+        b, state = self._fetch_tick([self._cand("hog", 40.0, 6.0)] + smalls)
+        self.assertFalse(state.candidate_floor_active)
+        b._skip_candidates_below_floor.assert_not_called()
+
+    def test_many_small_apps_and_no_hog_are_all_fair_game(self):
+        b, state = self._fetch_tick([self._cand(f"s{i}", 20.0, 1.0) for i in range(4)])   # cpu 80 %
+        self.assertFalse(state.candidate_floor_active)
+
+    def test_the_large_consumers_do_not_count_towards_the_sum(self):
+        """A 20 GB hog alone is over 50 % of memory; it must not lift the floor for the small ones."""
+        b = self._balancer()
+        self.assertFalse(b._small_candidates_add_up(
+            [self._cand("hog", 10.0, 20.0), self._cand("a", 2.0, 0.5)]))
+        self.assertTrue(b._small_candidates_add_up(
+            [self._cand("hog", 10.0, 20.0)] + [self._cand(f"s{i}", 2.0, 4.0) for i in range(4)]))
+
+
 class HeldQueueTests(unittest.TestCase):
     """The balancer side of the held-app queue."""
 
@@ -114,6 +311,41 @@ class HeldQueueTests(unittest.TestCase):
         self.app_utils.update_app_status.assert_called_once_with("live.id", "running")
         state.reset.assert_called_once_with()
         self.assertTrue(b.app_priority_queue.empty())
+
+    def _run_release_loop_once(self, b, level):
+        """Run one iteration of the release loop with the given system level."""
+        b.is_running = True
+        b.control_manager = types.SimpleNamespace(current_level=level)
+
+        def stop(_seconds):
+            b.is_running = False
+        with mock.patch.object(balancer_mod.time, "sleep", side_effect=stop):
+            b._run_held_release_loop()
+
+    def test_release_loop_resumes_when_not_critical(self):
+        # Needs no monitor loop and no disk-level information: it must still
+        # release while the monitor thread is stuck in a slow limit write.
+        b = self._balancer()
+        p = _spawn_stopped()
+        self.addCleanup(_reap, p)
+        b.app_priority_queue.put((_entry(p), 10))
+
+        self._run_release_loop_once(b, "high")
+
+        time.sleep(0.1)
+        self.assertNotEqual(_state(p.pid), "T")
+        self.app_utils.update_app_status.assert_called_once_with("app.id", "running")
+
+    def test_release_loop_keeps_holding_while_critical(self):
+        b = self._balancer()
+        p = _spawn_stopped()
+        self.addCleanup(_reap, p)
+        b.app_priority_queue.put((_entry(p), 10))
+
+        self._run_release_loop_once(b, "critical")
+
+        self.assertEqual(_state(p.pid), "T")
+        self.assertFalse(b.app_priority_queue.empty())
 
     def test_drain_does_not_resume_a_recycled_pid(self):
         b = self._balancer()

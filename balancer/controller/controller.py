@@ -27,7 +27,9 @@ class Controller:
         # (or a newer sync) retire a sync that is still waiting on D-Bus.
         self._sync_lock = threading.Lock()
         self._sync_gen = {}
-        # unit -> Event set when its memory.high write (kernel reclaim included) is done.
+        # unit -> Events, each set when one memory.high write (kernel reclaim included) is done.
+        # A list, not one Event: a second write to the same unit must not hide the first, which
+        # may still be reclaiming.  Finished ones are pruned on every access.
         self._reclaim_done = {}
 
     def get_uid(self):
@@ -590,9 +592,20 @@ class Controller:
                         self._clear_limits_via_cgroupfs(matching_app)
                     return True
                 except subprocess.CalledProcessError as e:
+                    stderr = (e.stderr or "").strip()
+                    if "not found" in stderr or "not loaded" in stderr:
+                        # The unit is gone (its cgroup directory can linger for a moment, which
+                        # is why callers that checked for it first still get here).  Retrying
+                        # cannot help, and a limit dies with its unit: for a restore that is
+                        # the outcome wanted.
+                        if is_restore:
+                            logger.info(f"{matching_app} is already gone; nothing to restore")
+                            return True
+                        logger.warning(f"{matching_app} is gone ({stderr}); not retrying")
+                        return False
                     logger.warning(
                         f"Attempt {attempt}/{_MAX_RETRIES} failed for {matching_app}: "
-                        f"returncode={e.returncode}, stderr={e.stderr.strip()}"
+                        f"returncode={e.returncode}, stderr={stderr}"
                     )
                     if attempt < _MAX_RETRIES:
                         time.sleep(0.5)
@@ -772,7 +785,8 @@ class Controller:
         outcome = []
         finished = threading.Event()
         with self._sync_lock:
-            self._reclaim_done[unit] = finished
+            self._prune_reclaims()
+            self._reclaim_done.setdefault(unit, []).append(finished)
 
         def write():
             try:
@@ -783,16 +797,46 @@ class Controller:
                 finished.set()
 
         threading.Thread(target=write, daemon=True, name=f"memory-high-{unit[:40]}").start()
-        if finished.wait(self._MEMORY_HIGH_WAIT):
-            if outcome:
-                raise outcome[0]
-        else:
-            logger.info(f"memory.high of {unit} set; reclaim down to the new limit continues in the background")
+        # Wait only as long as it takes the value to read back: the kernel stores the limit
+        # before it starts reclaiming, so that is a few milliseconds, not the fixed second it
+        # used to cost every limit.  _MEMORY_HIGH_WAIT is just the upper bound, for a writer
+        # thread that is slow to get scheduled on a machine at 100% CPU.
+        deadline = time.monotonic() + self._MEMORY_HIGH_WAIT
+        while True:
+            if finished.wait(0.02):
+                if outcome:
+                    raise outcome[0]
+                return
+            if self._memory_high_reads_back(target, value) or time.monotonic() >= deadline:
+                logger.info(f"memory.high of {unit} set; reclaim down to the new limit continues in the background")
+                return
+
+    @staticmethod
+    def _memory_high_reads_back(target: str, value: str) -> bool:
+        try:
+            with open(target, encoding="utf-8") as handle:
+                raw = handle.read().strip()
+        except OSError:
+            return False
+        if value == "max":
+            return raw == "max"
+        try:
+            return abs(int(raw) - int(value)) <= 4096      # the kernel rounds down to a page
+        except ValueError:
+            return False
+
+    def _prune_reclaims(self) -> None:
+        """Drop finished reclaim Events.  Caller holds ``_sync_lock``."""
+        for unit in list(self._reclaim_done):
+            self._reclaim_done[unit] = [e for e in self._reclaim_done[unit] if not e.is_set()]
+            if not self._reclaim_done[unit]:
+                del self._reclaim_done[unit]
 
     def reclaim_in_progress(self) -> bool:
         """True while a direct memory.high write is still reclaiming a cgroup."""
         with self._sync_lock:
-            return any(not event.is_set() for event in self._reclaim_done.values())
+            self._prune_reclaims()
+            return bool(self._reclaim_done)
 
     def _invalidate_sync(self, unit: str) -> None:
         with self._sync_lock:
@@ -827,9 +871,9 @@ class Controller:
         # Telling systemd the value while the kernel is still reclaiming makes systemd
         # run the same reclaim in its own main loop and stall; wait until it is done.
         with self._sync_lock:
-            reclaim = self._reclaim_done.get(unit)
-        if reclaim is not None:
-            deadline = time.monotonic() + self._SYNC_RECLAIM_WAIT
+            reclaims = list(self._reclaim_done.get(unit, ()))
+        deadline = time.monotonic() + self._SYNC_RECLAIM_WAIT
+        for reclaim in reclaims:
             while not reclaim.wait(1.0):
                 if self._sync_is_stale(unit, gen) or time.monotonic() > deadline:
                     break

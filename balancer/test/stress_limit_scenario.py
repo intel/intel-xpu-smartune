@@ -245,6 +245,10 @@ def main():
     print(f"hogs: {len(sizes)} x {sizes[0]} GB ({args.workers} workers each) = {sum(sizes):.1f} GB "
           f"({sum(sizes) / total * 100:.0f}% of MemTotal; per app {sizes[0] / total * 100:.0f}%, "
           f"per-app bar {PER_APP_BAR * 100:.0f}%, aggregate bar {AGG_BAR * 100:.0f}%)")
+    if args.scenario == "aggregate" and sizes[0] >= total * PER_APP_BAR * 0.95:
+        print(f"warning: {sizes[0]} GB per hog is at the per-app bar ({total * PER_APP_BAR:.2f} GB), so "
+              f"some hogs may count as large rather than as part of a group of small ones; "
+              f"use --mem-gb {total * PER_APP_BAR * 0.93:.1f} or less")
     if sum(sizes) > avail:
         print(f"note: the hogs exceed MemAvailable by {sum(sizes) - avail:.1f} GB -- that part goes to swap "
               f"(SwapFree={meminfo_gb()['SwapFree']:.1f} GB); expect the machine to be sluggish while it runs")
@@ -343,10 +347,12 @@ def main():
         verdict.append("FAIL: " + aborted)
     if unexpected:
         verdict.append("FAIL: something outside the stress scopes was limited")
-    if args.scenario in ("single", "two") and not first_limited:
+    if not first_limited:
         verdict.append("INCONCLUSIVE: nothing limited (did the system reach critical?)")
-    if args.scenario == "aggregate" and len(first_limited) < 2:
-        verdict.append("CHECK: expected several small hogs to be limited one at a time")
+    elif args.scenario == "aggregate" and len(first_limited) == 1:
+        # One limit relieving the pressure is the *good* outcome: the others must then be left alone.
+        print("\nnote: one small hog was limited and that was enough to leave critical; the rest "
+              "were correctly left alone.")
     print("\nVERDICT:", "; ".join(verdict) if verdict else "OK")
     return 1 if any(v.startswith("FAIL") for v in verdict) else 0
 

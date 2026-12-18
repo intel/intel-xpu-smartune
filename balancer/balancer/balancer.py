@@ -485,6 +485,7 @@ class _MonitorLoopState:
     candidate_floor_active: bool = False          # the batch leader is big: smaller candidates are held to a per-app floor
     top_source: Optional[str] = None              # channel the held batch was sampled for: "sys" | "disk_io"
     top_fetched_at: float = 0.0                   # when the held batch was sampled (batch-age guard)
+    top_data_at: float = 0.0                      # when its *contents* were sampled (the cache can be older than the batch)
     restore_pending: bool = False                 # True when there are apps waiting to be restored
     pressure_start_time: Optional[float] = None   # timestamp when pressure entered medium/low
     current_pressure: Optional[str] = None        # current pressure level; used to detect stability
@@ -523,6 +524,10 @@ class _MonitorLoopState:
         self.idle_check_interval = self.default_idle_check_interval
         self.pressure_start_time = None
 
+    def schedule_recheck(self, seconds: float) -> None:
+        """Run the next decision pass in *seconds* instead of waiting a whole idle_check_interval."""
+        self.last_check_time = self.current_time - self.idle_check_interval + min(seconds, self.idle_check_interval)
+
     def drop_top_batch(self) -> None:
         """Forget the held candidate batch and everything derived from it."""
         self.top_consume_apps = []
@@ -530,6 +535,7 @@ class _MonitorLoopState:
         self.candidate_floor_active = False
         self.top_source = None
         self.top_fetched_at = 0.0
+        self.top_data_at = 0.0
 
     def keep_top_batch(self, apps: list, reach_threshold: bool, source: str, now: float) -> None:
         """Record a freshly sampled batch together with its channel and age."""
@@ -593,7 +599,8 @@ class TopConsumerPrefetcher:
 
     CACHE_TTL = 5.0                       # rising-edge / listener debounce window (s)
     MAX_CACHE_AGE = 30.0                  # past this the cached top list is refreshed in background (s)
-    CRITICAL_WAIT = 0.35                  # max wait for an in-flight prefetch on cold-start (s)
+    MAX_USABLE_AGE = 120.0                # past this it is not acted on at all: resample first (s)
+    CRITICAL_WAIT = 5.0                   # max wait for an in-flight prefetch (about one sampling pass) (s)
     SUSTAINED_CRITICAL_REFRESH_SEC = 45.0  # seconds of sustained critical before background recheck
                                            # (wall-clock, independent of the loop's tick cadence)
 
@@ -646,22 +653,23 @@ class TopConsumerPrefetcher:
             f"blocking={cost['sync_runs']} run(s), {cost['sync_wall']:.1f}s"
         )
 
-    def start(self, reason: str) -> None:
+    def start(self, reason: str, force: bool = False) -> bool:
         """Kick off a background prefetch. No-op when one is already in
         flight or when the cache was refreshed within ``CACHE_TTL``
-        seconds (back-to-back trigger debounce).
+        seconds (back-to-back trigger debounce; ``force`` skips that, never the
+        in-flight check).  Returns whether one was started.
 
         Caller is responsible for ensuring auto-limit is enabled before
         invoking this — the cache has no other consumer.
         """
         if self._inflight.is_set():
             logger.debug(f"Top-consumer prefetch skipped ({reason}): fetch already in flight")
-            return
+            return False
         with self._lock:
             age = time.time() - self._cache["fetched_at"]
-            if self._cache["apps"] and age < self.CACHE_TTL:
+            if not force and self._cache["apps"] and age < self.CACHE_TTL:
                 logger.debug(f"Top-consumer prefetch skipped ({reason}): cache fresh, age={age:.2f}s")
-                return
+                return False
         self._inflight.set()
         t0 = time.time()
         logger.debug(f"Top-consumer prefetch started ({reason})")
@@ -688,6 +696,13 @@ class TopConsumerPrefetcher:
                 self._inflight.clear()
 
         threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def cache_age(self) -> float:
+        """Seconds since the cached list was sampled; infinity when nothing was ever fetched."""
+        with self._lock:
+            fetched_at = self._cache["fetched_at"]
+        return (time.time() - fetched_at) if fetched_at else float("inf")
 
     def is_stale(self) -> bool:
         """True when the cache is empty or older than ``MAX_CACHE_AGE``.
@@ -701,7 +716,20 @@ class TopConsumerPrefetcher:
                 return True
             return (time.time() - self._cache["fetched_at"]) > self.MAX_CACHE_AGE
 
-    def resolve_for_critical(self):
+    def _wait_inflight(self, timeout: float) -> float:
+        """Wait until the in-flight prefetch (if any) has finished; returns the seconds waited.
+
+        ``_inflight`` is set *while* a fetch runs, so ``Event.wait()`` on it returns at once
+        when one is running -- which is how the "wait up to CRITICAL_WAIT" below used to be a
+        no-op that logged "waited 0.00s" and went on to a second, duplicate sample.
+        """
+        started = time.time()
+        deadline = started + timeout
+        while self._inflight.is_set() and time.time() < deadline:
+            time.sleep(0.02)
+        return time.time() - started
+
+    def resolve_for_critical(self, newer_than: float = None):
         """Return ``(apps, reach_threshold)`` for the critical-path lookup.
 
         Order of operations:
@@ -720,12 +748,24 @@ class TopConsumerPrefetcher:
             threshold = bool(self._cache["reach_threshold"])
             fetched_at = self._cache["fetched_at"]
             age = time.time() - fetched_at
+        if newer_than and fetched_at and fetched_at < newer_than and self._inflight.is_set():
+            # A fresh sample was asked for (the previous list had nothing worth limiting) and
+            # is on its way.  Going through the same list again only to reject it again costs a
+            # pass and doubles the back-off; wait for the one that replaces it.
+            waited = self._wait_inflight(self.CRITICAL_WAIT)
+            with self._lock:
+                apps = list(self._cache["apps"])
+                threshold = bool(self._cache["reach_threshold"])
+                fetched_at = self._cache["fetched_at"]
+                age = time.time() - fetched_at
+            logger.info(f"Critical resolve: waited {waited:.2f}s for the fresh sample "
+                        f"({'got it' if fetched_at >= newer_than else 'not ready, using the previous one'})")
         # Validity is "has a fetch ever completed", not "did it find anything".
         # An idle machine legitimately has no app above the threshold, and
         # testing the list meant that answer was indistinguishable from a cold
         # start -- so every critical event on such a machine paid the full
         # synchronous sampling cost, over and over, to be told [] again.
-        if fetched_at:
+        if fetched_at and age <= self.MAX_USABLE_AGE:
             if age > self.MAX_CACHE_AGE:
                 logger.info(
                     f"Critical resolve: cached top is stale (age={age:.1f}s > "
@@ -735,12 +775,17 @@ class TopConsumerPrefetcher:
             else:
                 logger.debug(f"Critical resolve: using cached top (age={age:.2f}s, apps={len(apps)})")
             return apps, threshold
+        if fetched_at:
+            # Minutes old: the ranking, the pids and even which apps exist have moved on (a
+            # 19-minute-old list named a scope that had since been recreated, and the limit
+            # landed on the wrong snapshot).  Acting on it is worse than the seconds a
+            # resample costs, so fall through to the in-flight wait / blocking fetch below.
+            logger.info(f"Critical resolve: cached top is {age:.0f}s old (> {self.MAX_USABLE_AGE:.0f}s): "
+                        f"too old to act on, resampling")
 
         if self._inflight.is_set():
             logger.debug(f"Critical resolve: waiting up to {self.CRITICAL_WAIT}s for in-flight prefetch")
-            waited = time.time()
-            self._inflight.wait(self.CRITICAL_WAIT)
-            waited = time.time() - waited
+            waited = self._wait_inflight(self.CRITICAL_WAIT)
             with self._lock:
                 apps = list(self._cache["apps"])
                 threshold = bool(self._cache["reach_threshold"])
@@ -748,7 +793,7 @@ class TopConsumerPrefetcher:
             # Same reasoning as above: the prefetch having finished is what
             # matters, not whether it found anyone. Re-running it synchronously
             # to get the same empty list back costs seconds and buys nothing.
-            if fetched_at:
+            if fetched_at and time.time() - fetched_at <= self.MAX_USABLE_AGE:
                 logger.info(f"Critical resolve: got cache after waiting {waited:.2f}s "
                             f"(apps={len(apps)})")
                 return apps, threshold
@@ -762,6 +807,14 @@ class TopConsumerPrefetcher:
         result = self._fetch()
         self._record_cost("critical_sync", time.time() - t0,
                           time.thread_time() - cpu0, synchronous=True)
+        try:
+            fresh_apps, fresh_threshold = result
+            with self._lock:      # the next critical tick should not pay for this again
+                self._cache["apps"] = list(fresh_apps or [])
+                self._cache["reach_threshold"] = bool(fresh_threshold)
+                self._cache["fetched_at"] = time.time()
+        except (TypeError, ValueError):
+            pass
         return result
 
 
@@ -1184,6 +1237,15 @@ class DynamicBalancer:
                 # then had passive turned off still has to give the files back.
                 self.control_manager.sample_memory()
 
+                # Warm the top-consumer cache as soon as memory starts to climb, on every pass.
+                # It used to sit inside the idle_check gate (10 s), so a hog that took the
+                # machine from idle to critical in 5-8 s was often noticed only at critical,
+                # leaving the first limit to a blocking multi-second sample or a stale list.
+                # Cheap: reads the sample window and two flags; start() debounces and the slope
+                # arm rate-limits itself.
+                if passive_enabled:
+                    self._maybe_prefetch_early(state)
+
                 if quiet:
                     # The whole decision block is skipped, not just neutered.
                     # SystemPressureMonitor is stopped for the length of the run,
@@ -1291,6 +1353,8 @@ class DynamicBalancer:
             idle_check_interval=default_idle_check_interval,
         )
 
+    _CLIMB_REFRESH_MIN = 10.0   # s: the climbing-fast arm resamples at most this often
+
     def _maybe_prefetch_early(self, state: "_MonitorLoopState") -> None:
         """Warm the top-consumer cache before the pressure *level* moves.
 
@@ -1322,12 +1386,17 @@ class DynamicBalancer:
             return
 
         rise = self.control_manager.swap.mem_rise_rate()
-        if rise is not None and rise >= MEM_RISE_TRIGGER:
-            logger.info(
-                f"Memory climbing fast (+{100.0 * rise:.0f} points across the window): "
-                f"warming top-consumer cache"
-            )
-            self.top_prefetcher.start("memory_climbing")
+        # Called every ~1 s now, so the slope arm is held to the cadence it used to have by
+        # accident: not again while the cached list is younger than _CLIMB_REFRESH_MIN.
+        if (rise is not None and rise >= MEM_RISE_TRIGGER
+                and self.top_prefetcher.cache_age() >= self._CLIMB_REFRESH_MIN):
+            # Logged only when a fetch really starts: this runs every pass, and while one is in
+            # flight (about 3 s) start() says no -- which used to print the line three times.
+            if self.top_prefetcher.start("memory_climbing"):
+                logger.info(
+                    f"Memory climbing fast (+{100.0 * rise:.0f} points across the window): "
+                    f"warming top-consumer cache"
+                )
 
     def _on_critical_state_changed(self, is_critical: bool) -> None:
         """Critical-state listener — backstops the rising-edge prefetch
@@ -1415,13 +1484,9 @@ class DynamicBalancer:
             )
             self.top_prefetcher.start("entering_high")
 
-        # The high edge above assumes pressure climbs through the bands, but it
-        # can jump low → critical in a single refresh, in which case
-        # "entering_high" never fires and the first critical pays for a
-        # synchronous multi-second fetch. These two catch the climb before the
-        # level does. Both are edge-triggered here and debounced by CACHE_TTL
-        # inside start(), so a machine sitting above the line does not resample.
-        self._maybe_prefetch_early(state)
+        # (The pre-OOM-band and climbing-fast arms, which catch a climb before the level moves,
+        # run on every loop pass instead -- see _maybe_prefetch_early and its call in the loop.
+        # Here they would only be looked at once per idle_check_interval, ten seconds.)
 
         # Sustained-critical recheck: if critical persists for SUSTAINED_CRITICAL_REFRESH_SEC,
         # the original top1 has had ample time to settle under its limit. Refresh top in
@@ -1525,6 +1590,7 @@ class DynamicBalancer:
     # on the cached top list is taken: a memory.high on a large hog needs tens of seconds of
     # reclaim, and walking on to the next consumer meanwhile limits innocent apps (the
     # session, the shell) for pressure the first limit is already about to remove.
+    _FRESHER_BY = 5.0          # s: a cached sample must be this much newer to replace a held batch
     _LIMIT_SETTLE_MIN = 5.0    # s, after the first limit of a critical episode
     _LIMIT_BACKOFF = 3.0       # each further limit in the same episode multiplies the wait by this ...
     _LIMIT_SETTLE_CAP = 120.0  # ... up to this many seconds: limiting on and on is not helping
@@ -1578,11 +1644,33 @@ class DynamicBalancer:
                 consumer_thresholds.CPU_PCT, consumer_thresholds.MEM_FRACTION * 100,
                 consumer_thresholds.AGG_CPU_PCT, consumer_thresholds.AGG_MEM_FRACTION * 100)
         if skipped and not state.top_consume_apps:
-            logger.info("[auto-limit] no remaining candidate is above the per-app floor; "
-                        "backing off before sampling again")
-            self._last_sys_limit_at = time.monotonic()
-            self._sys_limit_count = getattr(self, "_sys_limit_count", 0) + 1
-            state.drop_top_batch()
+            self._back_off_no_candidate(state, "no remaining candidate is above the per-app floor")
+
+    _EMPTY_RECHECK_MIN = 3.0     # s: about one top-consumer sample
+    _EMPTY_RECHECK_CAP = 30.0    # s
+    _EMPTY_EPISODE_GAP = 120.0   # s without an empty pass: start the streak again
+
+    def _back_off_no_candidate(self, state: "_MonitorLoopState", why: str) -> None:
+        """The held list gave nothing to limit: ask for a fresh sample and look again soon.
+
+        Not a limit, so it does not touch the limit pacing (that wait exists to let a limit
+        bite, and nothing was limited -- counting it made a list that merely predated the
+        hogs push the next real limit out to 15 s, then 45 s).  The list was empty or dead
+        because it was sampled too early, so the remedy is a fresh sample, forced past the
+        usual debounce, and a recheck when it should be ready: 3 s, then 6, 12, 24, 30 s if
+        passes keep coming back empty.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_last_empty_at", 0.0) > self._EMPTY_EPISODE_GAP:
+            self._empty_streak = 0
+        self._last_empty_at = now
+        self._empty_streak = getattr(self, "_empty_streak", 0) + 1
+        delay = min(self._EMPTY_RECHECK_CAP, self._EMPTY_RECHECK_MIN * 2 ** (self._empty_streak - 1))
+        logger.info("[auto-limit] %s; taking a fresh sample and looking again in %.0fs", why, delay)
+        state.drop_top_batch()
+        self._need_sample_after = time.time()
+        self.top_prefetcher.start("no_candidate", force=True)
+        state.schedule_recheck(delay)
 
     def _limit_wait_seconds(self) -> float:
         """Minimum gap after the latest limit: 5, 15, 45, 120 s ... capped.
@@ -1610,6 +1698,7 @@ class DynamicBalancer:
             self._sys_limit_count = 0            # a new episode: forget the old back-off
         if self.control_manager.current_level != "critical":
             self._sys_limit_count = 0
+            self._empty_streak = 0
             reason = "system pressure is no longer critical"
         elif last:
             since = now - last
@@ -1788,14 +1877,25 @@ class DynamicBalancer:
                 target_app.get('cgroup_id'),
             ) if ident
         }
+        # The cgroups this candidate really is.  An uncontrolled app is an *instance*: three
+        # shells running `stress` sit in three scopes and are three things to limit (the same
+        # identity the auto-limit exclusions use).  Only a controlled app is one thing across
+        # all its cgroups, so only for those does a match on the app's name count.
+        own_cgroups = {str(app_id)} if app_id else set()
+        if target_app.get('cgroup_id'):
+            own_cgroups.add(str(target_app['cgroup_id']))
         for cgroup in [target_app.get('cgroup'), *(target_app.get('extra_cgroups') or [])]:
             if cgroup:
                 candidate_ids.add(os.path.basename(str(cgroup).rstrip('/')))
+                own_cgroups.add(os.path.basename(str(cgroup).rstrip('/')))
 
         with self.all_limits.lock:
             for candidate_id in candidate_ids:
                 found = self.all_limits.by_any_id(candidate_id, source="auto")
-                if found is not None and found[1].limit_parts.get('cpu_mem_limited', False):
+                if found is None or not found[1].limit_parts.get('cpu_mem_limited', False):
+                    continue
+                key, entry = found
+                if entry.is_controlled or not own_cgroups or own_cgroups & ({key} | set(entry.cgroups or [])):
                     return True
         return False
 
@@ -1848,12 +1948,25 @@ class DynamicBalancer:
                 self._tick_memory_reclaim(state)
                 return
 
+            if not handling_disk_io and state.top_consume_apps and state.top_data_at:
+                # A prefetch can finish while an older batch is still being walked (the first
+                # critical tick used an 81 s old list, a fresh one landed 17 s later, and the old
+                # one was spent first).  Prefer the newer sample once it is clearly newer.
+                held_age = time.time() - state.top_data_at
+                if self.top_prefetcher.cache_age() + self._FRESHER_BY < held_age:
+                    logger.info(
+                        "[auto-limit] a top-consumer sample %.0fs old replaces the held batch (%.0fs old)",
+                        self.top_prefetcher.cache_age(), held_age)
+                    state.drop_top_batch()
+
             if not handling_disk_io:
                 state.pressure_start_time = None
                 if not state.top_consume_apps:
-                    apps, reach_threshold = self.top_prefetcher.resolve_for_critical()
+                    apps, reach_threshold = self.top_prefetcher.resolve_for_critical(
+                        newer_than=getattr(self, "_need_sample_after", None))
                     state.keep_top_batch(self._drop_excluded_candidates(apps),
                                          reach_threshold, channel, state.current_time)
+                    state.top_data_at = time.time() - self.top_prefetcher.cache_age()
                     # The batch test lets a batch through on one large consumer, and every
                     # candidate behind it used to inherit that verdict.  Small candidates are
                     # therefore held to the per-app floor -- unless the small ones add up
@@ -1876,15 +1989,38 @@ class DynamicBalancer:
             if state.top_consume_apps:
                 self._update_dominant_flag_from_top(state)
 
+                verified = False
                 if not handling_disk_io:
-                    should_adjust, is_controlled, app_id, limit_rates = self._handle_critical_pressure(
-                        state.top_consume_apps, state.reach_threshold)
                     # CPU/mem critical acts on the #1 top consumer. An existing I/O-only
                     # cap must not suppress CPU/memory protection for this same cgroup.
-                    target_app = state.top_consume_apps[0]
-                    can_apply = (not self._target_has_auto_cpu_mem_limit(target_app, app_id)
-                                 and state.reach_threshold and should_adjust and app_id)
+                    # A candidate that is eligible but unusable -- already limited, gone, or
+                    # no longer the hog it was sampled as -- is stepped over at once: one
+                    # limit per pass, but a dead entry must not cost a whole idle_check_interval
+                    # (ten seconds each), which is how a 20 s old list took 32 s to reach the hog.
+                    passed_over = []     # why each stepped-over candidate was unusable
+                    while True:
+                        should_adjust, is_controlled, app_id, limit_rates = self._handle_critical_pressure(
+                            state.top_consume_apps, state.reach_threshold)
+                        target_app = state.top_consume_apps[0]
+                        eligible = bool(state.reach_threshold and should_adjust and app_id)
+                        can_apply = eligible and not self._target_has_auto_cpu_mem_limit(target_app, app_id)
+                        present = bool(can_apply and target_app and self._target_still_present(target_app, app_id))
+                        verified = bool(present and self._revalidate_candidate(
+                            target_app, app_id, state.candidate_floor_active, state.top_consume_apps))
+                        if not verified:
+                            why = ("not eligible" if not eligible else "already limited" if not can_apply
+                                   else "gone" if not present else "failed the live check")
+                            passed_over.append(
+                                f"{(target_app.get('process') or {}).get('name') or app_id}: {why}")
+                        if verified or not eligible or len(state.top_consume_apps) <= 1:
+                            break
+                        state.top_consume_apps.pop(0)
                     consumed_idx = 0
+                    if eligible and not verified and len(state.top_consume_apps) <= 1:
+                        # Everything left was unusable.  Not a limit, but do not re-sample and
+                        # re-walk every pass either: back off like an empty list does.
+                        self._back_off_no_candidate(
+                            state, "no usable candidate in the held list (" + "; ".join(passed_over[:6]) + ")")
                 else:
                     should_adjust, is_controlled, app_id, limit_rates, target_app, consumed_idx = \
                         self._handle_disk_io_stressed(state.top_consume_apps)
@@ -1894,8 +2030,9 @@ class DynamicBalancer:
                     # here -- successive critical ticks move on to the next heavy consumer.
                     can_apply = (disk_level == "critical"
                                  and state.reach_threshold and should_adjust and app_id)
+                    verified = bool(can_apply and target_app and self._target_still_present(target_app, app_id))
 
-                if can_apply and target_app and self._target_still_present(target_app, app_id):
+                if verified:
                     applied = self._apply_resource_limits(
                         target_app,
                         app_id,
@@ -1909,6 +2046,7 @@ class DynamicBalancer:
                     if applied and not handling_disk_io:
                         self._last_sys_limit_at = time.monotonic()
                         self._sys_limit_count = getattr(self, "_sys_limit_count", 0) + 1
+                        self._empty_streak = 0
 
                 if not handling_disk_io:
                     # L2 runs after L1 in the same tick, deliberately.  L1 has
@@ -1930,7 +2068,9 @@ class DynamicBalancer:
                     # Drop the candidate we actually acted on, not blindly the head: the head
                     # is often a Critical app we deliberately skipped, and popping it would
                     # discard a valid future target while keeping the one just limited.
-                    state.top_consume_apps.pop(consumed_idx)
+                    # (Empty when this pass found nothing usable and dropped the whole list.)
+                    if state.top_consume_apps:
+                        state.top_consume_apps.pop(consumed_idx)
                 else:
                     # Critical, but the whole batch was unthrottleable. Popping one entry per
                     # tick would re-walk the same dead list for several ticks; drop it so the
@@ -3459,6 +3599,108 @@ class DynamicBalancer:
             "Skipping limit for %r: app is already gone (pids=%s, no cgroup)",
             app_id, sorted(pids)[:5] or "unknown",
         )
+        return False
+
+    _LIVE_CPU_WINDOW = 0.25   # s between the two cpu.stat reads of a live CPU check
+
+    def _live_cpu_pct(self, cgroups) -> float:
+        """CPU use of *cgroups* over a short window, in the unit of ``cpu_avg`` (% of the machine)."""
+        memory = self.control_manager.memory
+        before = sum(memory.read_cpu_usec(cg) or 0 for cg in cgroups)
+        time.sleep(self._LIVE_CPU_WINDOW)
+        after = sum(memory.read_cpu_usec(cg) or 0 for cg in cgroups)
+        cpus = os.cpu_count() or 1
+        return max(0.0, (after - before) / (self._LIVE_CPU_WINDOW * 1_000_000.0 * cpus) * 100.0)
+
+    def _live_working_set_gb(self, app_info: dict, app_id: str = None) -> float:
+        """Working set (memory.current + swap) of every cgroup of a candidate, from cgroupfs."""
+        memory = self.control_manager.memory
+        process = app_info.get('process') or {}
+        main = (app_id or os.path.basename((app_info.get('cgroup') or '').rstrip('/'))
+                or app_info.get('cgroup_id') or (app_info.get('app') or {}).get('id'))
+        total = 0
+        for cg in [c for c in [main] + list(app_info.get('extra_cgroups') or []) if c]:
+            total += (memory.read_current(cg) or 0) + (memory.read_swap_current(cg) or 0)
+        return total / (1024 ** 3)
+
+    def _small_ones_add_up_live(self, candidates, total_gb: float) -> bool:
+        """Do the candidates that are not large add up -- judged on cgroupfs now, not on the sample?
+
+        The flag the batch was given is computed from the sample, which in a fast climb can
+        be taken while the hogs are still half grown: the same six apps that add up to 87% of
+        memory a few seconds later summed to far less then.  Judging the remaining candidates
+        on their current memory (and the sampled CPU) keeps the aggregate rule honest.
+        """
+        small = []
+        for info in candidates or []:
+            ws = self._live_working_set_gb(info)
+            cpu = float((info.get('process') or {}).get('cpu_avg') or 0)
+            if not consumer_thresholds.is_large_consumer(cpu, ws, total_gb):
+                small.append((cpu, ws))
+        return consumer_thresholds.small_consumers_add_up(small, total_gb)
+
+    def _revalidate_candidate(self, target_app: dict, app_id: str, floor_active: bool,
+                              candidates=None) -> bool:
+        """Look at the one candidate about to be limited as it is *now*, not as it was sampled.
+
+        The candidate comes off a cached top-consumer list that can be tens of seconds old
+        (or more: a 19-minute-old one has been seen), so before acting on it:
+
+          * it must still have a live process in its cgroup -- otherwise it is a dead
+            snapshot, and limiting the same-named cgroup that replaced it would later be
+            "restored" by the reaper as a closed app;
+          * its pid snapshot is replaced by the live pids, which is what the reaper keeps
+            watching;
+          * unless the small apps are fair game as a group (``floor_active`` False), it must
+            still be a large consumer: memory (working set, i.e. current + swap, so a hog
+            that is already half in swap is not mistaken for a small app) or, only if the
+            memory is small, a short live CPU reading.
+
+        Reads cgroupfs only -- no sampling pass -- so it costs microseconds, plus a quarter
+        of a second when a CPU reading is needed.  A rejected candidate is not a limit: it
+        starts no wait and counts for nothing in the back-off.
+        """
+        name = (target_app.get('process') or {}).get('name') or app_id
+        memory = self.control_manager.memory
+        cgroups = [app_id] + [c for c in (target_app.get('extra_cgroups') or []) if c != app_id]
+        live, pids, working_set = [], [], 0
+        for cg in cgroups:
+            path = memory.get_full_path(cg)
+            try:
+                with open(os.path.join(path, "cgroup.procs"), encoding="utf-8") as handle:
+                    members = [int(p) for p in handle.read().split()]
+            except (OSError, ValueError):
+                continue
+            if not members:
+                continue
+            live.append(cg)
+            pids.extend(members)
+            working_set += (memory.read_current(cg) or 0) + (memory.read_swap_current(cg) or 0)
+        if not pids:
+            logger.info("[auto-limit] skip '%s' (%s): stale candidate, no live process in its cgroup",
+                        name, app_id)
+            return False
+
+        process = target_app.setdefault('process', {})
+        target_app['pids'] = sorted(set(pids))
+        if process.get('pid') not in pids:
+            process['pid'] = pids[0]
+
+        if not floor_active:
+            return True
+        total_gb = self._total_mem_gb()
+        ws_gb = working_set / (1024 ** 3)
+        if consumer_thresholds.is_large_consumer(0.0, ws_gb, total_gb):
+            return True
+        cpu = self._live_cpu_pct(live)
+        if consumer_thresholds.is_large_consumer(cpu, ws_gb, total_gb):
+            return True
+        if candidates and self._small_ones_add_up_live(candidates, total_gb):
+            return True            # not large alone, but the small ones now add up: fair game
+        logger.info(
+            "[auto-limit] skip '%s' (%s): not a large consumer now (cpu %.1f%% / mem %.2f GB; needs "
+            "cpu >= %.0f%% or mem >= %.0f%% of MemTotal) and the small ones do not add up",
+            name, app_id, cpu, ws_gb, consumer_thresholds.CPU_PCT, consumer_thresholds.MEM_FRACTION * 100)
         return False
 
     def _is_app_closed(self, entry: "LimitedApp") -> bool:

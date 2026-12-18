@@ -218,6 +218,39 @@ class CgroupfsFirstTest(unittest.TestCase):
         self.assertIsNot(writers["thread"], caller)       # the reclaim ran on its own thread
         self.assertEqual(self._read("memory.high"), str(512 * 1024 * 1024))
 
+    def test_the_caller_returns_as_soon_as_the_limit_reads_back_not_after_a_fixed_wait(self):
+        """The kernel stores memory.high before it reclaims, so the wait is milliseconds.  The
+        fixed wait used to cost every limit a full second; here the reclaim keeps running for
+        5 s and the caller must still be back in a fraction of the (default 1 s) upper bound."""
+        release = threading.Event()
+
+        def write(content, target):
+            _plain_write(content, target)
+            if os.path.basename(target) == "memory.high":
+                release.wait(5)
+
+        self.assertEqual(self.c._MEMORY_HIGH_WAIT, 1.0)
+        with mock.patch.object(controller_mod.app_utils, "write_cgroup_file", write), \
+                mock.patch.object(Controller, "_run_systemctl", side_effect=self._ok_systemctl):
+            started = time.monotonic()
+            ok = self.c._set_resource_quota(UNIT, cpu_quota=30, mem_high=512, prefer_cgroupfs=True)
+            elapsed = time.monotonic() - started
+            release.set()
+            self._wait_for_sync()
+        self.assertTrue(ok)
+        self.assertLess(elapsed, 0.5)
+
+    def test_two_reclaims_on_one_unit_are_both_tracked(self):
+        first, second = threading.Event(), threading.Event()
+        with self.c._sync_lock:
+            self.c._reclaim_done[UNIT] = [first, second]
+        self.assertTrue(self.c.reclaim_in_progress())
+        second.set()
+        self.assertTrue(self.c.reclaim_in_progress())       # the first is still reclaiming
+        first.set()
+        self.assertFalse(self.c.reclaim_in_progress())
+        self.assertEqual(self.c._reclaim_done, {})          # and nothing is left behind
+
     def test_manual_path_is_unchanged(self):
         calls = []
 
@@ -254,6 +287,44 @@ class CgroupfsFirstTest(unittest.TestCase):
                 mock.patch.object(Controller, "_run_systemctl", side_effect=self._ok_systemctl):
             self.assertTrue(self.c._set_resource_quota(UNIT, is_restore=True))
         self.assertEqual(writes, [])                        # already cleared: nothing to repair
+
+    def test_a_unit_that_is_already_gone_is_a_finished_restore_not_an_error(self):
+        """The scope can vanish between the existence check and systemctl: 'Unit … not found'
+        is retried three times and logged as an ERROR although there is nothing left to restore."""
+        calls = []
+
+        def gone(cmd, **kwargs):
+            calls.append(1)
+            raise subprocess.CalledProcessError(1, cmd, "", f"Failed to set unit properties on {UNIT}: Unit {UNIT} not found.")
+
+        with mock.patch.object(Controller, "_run_systemctl", side_effect=gone), \
+                mock.patch.object(controller_mod, "logger") as log:
+            self.assertTrue(self.c._set_resource_quota(UNIT, is_restore=True))
+        self.assertEqual(len(calls), 1)                     # no retries
+        log.error.assert_not_called()
+
+    def test_a_unit_that_is_gone_is_not_retried_when_limiting_either(self):
+        calls = []
+
+        def gone(cmd, **kwargs):
+            calls.append(1)
+            raise subprocess.CalledProcessError(1, cmd, "", f"Unit {UNIT} not found.")
+
+        with mock.patch.object(Controller, "_run_systemctl", side_effect=gone):
+            self.assertFalse(self.c._set_resource_quota(UNIT, cpu_quota=30, mem_high=512))
+        self.assertEqual(len(calls), 1)
+
+    def test_other_systemctl_failures_are_still_retried(self):
+        calls = []
+
+        def busy(cmd, **kwargs):
+            calls.append(1)
+            raise subprocess.CalledProcessError(1, cmd, "", "Connection timed out")
+
+        with mock.patch.object(Controller, "_run_systemctl", side_effect=busy), \
+                mock.patch.object(controller_mod.time, "sleep"):
+            self.assertFalse(self.c._set_resource_quota(UNIT, cpu_quota=30, mem_high=512))
+        self.assertEqual(len(calls), 3)
 
     def test_restore_never_goes_direct(self):
         with mock.patch.object(Controller, "_run_systemctl",

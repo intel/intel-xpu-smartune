@@ -102,6 +102,7 @@ class LimitSettleTests(unittest.TestCase):
     def _tick(self, hold):
         b = object.__new__(DynamicBalancer)
         b.top_prefetcher = mock.Mock()
+        b.top_prefetcher.cache_age.return_value = 0.0
         b._hold_for_limit_to_settle = mock.Mock(return_value=hold)
         b._tick_memory_reclaim = mock.Mock()
         b._handle_critical_pressure = mock.Mock(return_value=(False, False, None, None))
@@ -109,6 +110,7 @@ class LimitSettleTests(unittest.TestCase):
         b._update_dominant_flag_from_top = mock.Mock()
         b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=True)   # nothing to apply
         state = mock.Mock()
+        state.top_data_at = 0.0
         state.candidate_floor_active = False
         state.top_consume_apps = [{"app": {"id": "x"}}]
         state.stale_top_batch_reason.return_value = None
@@ -210,8 +212,28 @@ class CandidateFloorTests(unittest.TestCase):
 
     def _state(self, *cands):
         state = mock.Mock()
+        state.top_data_at = 0.0
         state.top_consume_apps = list(cands)
         return state
+
+    def test_repeated_empty_passes_look_less_often(self):
+        b = self._balancer()
+        b.top_prefetcher = mock.Mock()
+        delays = []
+        for _ in range(6):
+            state = self._state()
+            state.schedule_recheck.side_effect = delays.append
+            b._back_off_no_candidate(state, "nothing")
+        self.assertEqual(delays, [3.0, 6.0, 12.0, 24.0, 30.0, 30.0])
+
+    def test_an_old_streak_does_not_slow_a_new_episode(self):
+        b = self._balancer()
+        b.top_prefetcher = mock.Mock()
+        b._empty_streak = 4
+        b._last_empty_at = time.monotonic() - 500
+        state = self._state()
+        b._back_off_no_candidate(state, "nothing")
+        state.schedule_recheck.assert_called_once_with(3.0)
 
     def test_small_entries_are_skipped_and_the_next_big_one_is_kept(self):
         b = self._balancer()
@@ -222,15 +244,18 @@ class CandidateFloorTests(unittest.TestCase):
         self.assertEqual([c["process"]["name"] for c in state.top_consume_apps], ["hog2"])
         self.assertEqual(b._sys_limit_count, 0)           # skipping is not a limit
 
-    def test_nothing_left_defers_the_next_sampling(self):
+    def test_nothing_left_asks_for_a_fresh_sample_and_looks_again_soon(self):
         b = self._balancer()
         b._sys_limit_count = 0
+        b.top_prefetcher = mock.Mock()
         state = self._state(self._cand("shell", 2.0, 0.3), self._cand("claude", 5.0, 0.8))
         b._skip_candidates_below_floor(state)
-        self.assertEqual(state.top_consume_apps, [])
-        self.assertEqual(b._sys_limit_count, 1)
-        self.assertTrue(b._last_sys_limit_at > 0)
         state.drop_top_batch.assert_called_once()
+        b.top_prefetcher.start.assert_called_once_with("no_candidate", force=True)
+        state.schedule_recheck.assert_called_once_with(3.0)
+        # An empty list is not a limit: it must not push the next real limit out.
+        self.assertEqual(b._sys_limit_count, 0)
+        self.assertFalse(hasattr(b, "_last_sys_limit_at"))
 
     def _fetch_tick(self, apps):
         b = self._balancer()
@@ -240,6 +265,7 @@ class CandidateFloorTests(unittest.TestCase):
         b._skip_candidates_below_floor = mock.Mock()
         b._tick_memory_reclaim = mock.Mock()
         b.top_prefetcher = mock.Mock()
+        b.top_prefetcher.cache_age.return_value = 0.0
         b.top_prefetcher.resolve_for_critical.return_value = (apps, True)
         b._drop_excluded_candidates = lambda a: a
         b._refilter_held_batch = mock.Mock()
@@ -247,6 +273,7 @@ class CandidateFloorTests(unittest.TestCase):
         b._handle_critical_pressure = mock.Mock(return_value=(False, False, None, None))
         b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=True)
         state = mock.Mock()
+        state.top_data_at = 0.0
         state.top_consume_apps = []
         state.stale_top_batch_reason.return_value = None
         state.keep_top_batch.side_effect = lambda a, *rest: setattr(state, "top_consume_apps", a)
@@ -279,6 +306,337 @@ class CandidateFloorTests(unittest.TestCase):
             [self._cand("hog", 10.0, 20.0)] + [self._cand(f"s{i}", 2.0, 4.0) for i in range(4)]))
 
 
+class InstanceIdentityTests(unittest.TestCase):
+    """An uncontrolled app is an instance (one scope); only a controlled app is one thing across
+    all its cgroups.  Matching on the app's *name* made every other `stress` look limited as soon
+    as one scope was: five look-alike hogs, all 'already limited', one capped -- and the
+    pressure stayed critical for the 35 s the run lasted."""
+
+    def _balancer(self, **entry):
+        b = object.__new__(DynamicBalancer)
+        b.all_limits = balancer_mod.LimitRegistry()
+        b.all_limits.apps["smt-stress-5.scope"] = balancer_mod.LimitedApp(
+            public_app_id="stress", app_name="stress", source="auto", limit_rates={},
+            limit_parts={"cpu_mem_limited": True, "io_limited": False},
+            cgroups=["smt-stress-5.scope"], **entry)
+        return b
+
+    @staticmethod
+    def _cand(cgroup, app_id="stress"):
+        return {"app": {"id": app_id}, "cgroup": f"/user.slice/app.slice/{cgroup}", "cgroup_id": cgroup,
+                "process": {"name": "stress"}}
+
+    def test_the_limited_scope_itself_is_limited(self):
+        b = self._balancer()
+        self.assertTrue(b._target_has_auto_cpu_mem_limit(self._cand("smt-stress-5.scope"), "smt-stress-5.scope"))
+
+    def test_a_second_instance_with_the_same_name_is_not(self):
+        b = self._balancer()
+        self.assertFalse(b._target_has_auto_cpu_mem_limit(self._cand("smt-stress-3.scope"), "smt-stress-3.scope"))
+
+    def test_a_controlled_app_is_one_thing_across_its_cgroups(self):
+        b = self._balancer(is_controlled=True)
+        # sampled under another of its cgroups, but it is the same app
+        self.assertTrue(b._target_has_auto_cpu_mem_limit(self._cand("smt-stress-3.scope"), "smt-stress-3.scope"))
+
+    def test_an_extra_cgroup_of_the_limited_entry_counts(self):
+        b = self._balancer()
+        b.all_limits.apps["smt-stress-5.scope"].cgroups.append("smt-stress-6.scope")
+        self.assertTrue(b._target_has_auto_cpu_mem_limit(self._cand("smt-stress-6.scope"), "smt-stress-6.scope"))
+
+
+class LiveCandidateTests(unittest.TestCase):
+    """The candidate about to be limited is checked as it is now, not as it was sampled."""
+    TOTAL_MB = 32 * 1024
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.usage = {}            # cgroup -> (current bytes, swap bytes, cpu usec)
+
+    def _cgroup(self, name, procs, current_gb=0.0, swap_gb=0.0):
+        d = os.path.join(self.root, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "cgroup.procs"), "w") as h:
+            h.write("".join(f"{p}\n" for p in procs))
+        self.usage[name] = (int(current_gb * 1024 ** 3), int(swap_gb * 1024 ** 3), 0)
+
+    def _balancer(self):
+        b = object.__new__(DynamicBalancer)
+        usage = self.usage
+        memory = types.SimpleNamespace(
+            get_full_path=lambda cg: os.path.join(self.root, cg),
+            read_current=lambda cg: usage.get(cg, (0, 0, 0))[0],
+            read_swap_current=lambda cg: usage.get(cg, (0, 0, 0))[1],
+            read_cpu_usec=lambda cg: usage.get(cg, (0, 0, 0))[2])
+        b.control_manager = types.SimpleNamespace(memory=memory)
+        b.resource_monitor = types.SimpleNamespace(get_total_memory=lambda: self.TOTAL_MB)
+        return b
+
+    @staticmethod
+    def _target(pids=(111,), extra=()):
+        return {"process": {"name": "stress", "pid": pids[0] if pids else None},
+                "pids": list(pids), "extra_cgroups": list(extra)}
+
+    def test_a_cgroup_with_no_live_process_is_rejected(self):
+        self._cgroup("old.scope", [], current_gb=0.0)
+        b = self._balancer()
+        self.assertFalse(b._revalidate_candidate(self._target(), "old.scope", floor_active=True))
+
+    def test_a_cgroup_that_is_gone_is_rejected(self):
+        b = self._balancer()
+        self.assertFalse(b._revalidate_candidate(self._target(), "never-existed.scope", floor_active=True))
+
+    def test_live_pids_replace_the_sampled_snapshot(self):
+        """The reaper watches entry.pids: a snapshot of dead pids is what made it 'restore' a live app."""
+        self._cgroup("hog.scope", [4242, 4243], current_gb=9.0)
+        b = self._balancer()
+        target = self._target(pids=(111, 112))
+        self.assertTrue(b._revalidate_candidate(target, "hog.scope", floor_active=True))
+        self.assertEqual(target["pids"], [4242, 4243])
+        self.assertEqual(target["process"]["pid"], 4242)
+
+    def test_a_large_working_set_passes_without_a_cpu_reading(self):
+        self._cgroup("hog.scope", [7], current_gb=6.0)          # 6 GB of 32 GB, over the 15 % bar
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(side_effect=AssertionError("no CPU reading should be needed"))
+        self.assertTrue(b._revalidate_candidate(self._target(), "hog.scope", floor_active=True))
+
+    def test_swap_counts_towards_the_working_set(self):
+        """A hog already half in swap has a small RSS; it is still the hog."""
+        self._cgroup("hog.scope", [7], current_gb=1.0, swap_gb=8.0)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=0.0)
+        self.assertTrue(b._revalidate_candidate(self._target(), "hog.scope", floor_active=True))
+
+    def test_a_small_idle_candidate_is_rejected_when_the_floor_applies(self):
+        self._cgroup("shell.scope", [7], current_gb=0.3)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=2.0)
+        self.assertFalse(b._revalidate_candidate(self._target(), "shell.scope", floor_active=True))
+
+    def test_a_small_but_busy_candidate_is_kept_on_its_live_cpu(self):
+        self._cgroup("spin.scope", [7], current_gb=0.3)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=60.0)
+        self.assertTrue(b._revalidate_candidate(self._target(), "spin.scope", floor_active=True))
+
+    def test_small_apps_are_fair_game_when_they_add_up(self):
+        self._cgroup("small.scope", [7], current_gb=0.3)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(side_effect=AssertionError("size is not checked in this mode"))
+        self.assertTrue(b._revalidate_candidate(self._target(), "small.scope", floor_active=False))
+
+    def _batch(self, *names):
+        return [{"process": {"name": n, "cpu_avg": 5.0}, "cgroup": f"/x/{n}", "extra_cgroups": []}
+                for n in names]
+
+    def test_small_apps_that_now_add_up_are_fair_game_even_if_the_sample_said_otherwise(self):
+        """The floor flag comes from a sample that, in a fast climb, can be taken while the hogs
+        are still half grown.  Six 4.4 GB apps are each under the per-app bar (4.8 GB) but are
+        26 GB together; judged live they add up, so none of them may be refused."""
+        names = [f"s{i}.scope" for i in range(6)]
+        for n in names:
+            self._cgroup(n, [100], current_gb=4.4)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=20.0)
+        self.assertTrue(b._revalidate_candidate(self._target(), names[0], floor_active=True,
+                                                candidates=self._batch(*names)))
+
+    def test_one_small_app_among_idle_ones_is_still_refused(self):
+        self._cgroup("a.scope", [1], current_gb=1.0)
+        self._cgroup("b.scope", [2], current_gb=0.5)
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=3.0)
+        with mock.patch.object(balancer_mod, "logger") as log:
+            ok = b._revalidate_candidate(self._target(), "a.scope", floor_active=True,
+                                         candidates=self._batch("a.scope", "b.scope"))
+        self.assertFalse(ok)
+        self.assertIn("not a large consumer now", log.info.call_args.args[0])
+
+    def test_extra_cgroups_are_summed(self):
+        self._cgroup("a.scope", [1], current_gb=2.5)
+        self._cgroup("b.scope", [2], current_gb=2.5)            # 5 GB together, over the bar
+        b = self._balancer()
+        b._live_cpu_pct = mock.Mock(return_value=0.0)
+        self.assertTrue(b._revalidate_candidate(self._target(extra=("b.scope",)), "a.scope", floor_active=True))
+
+    def _policy_tick(self, valid, candidates=1, extra_state=None):
+        b = object.__new__(DynamicBalancer)
+        b._hold_for_limit_to_settle = mock.Mock(return_value=False)
+        b._tick_memory_reclaim = mock.Mock()
+        b._refilter_held_batch = mock.Mock()
+        b._update_dominant_flag_from_top = mock.Mock()
+        b._skip_candidates_below_floor = mock.Mock()
+        b._handle_critical_pressure = mock.Mock(return_value=(True, False, "x.scope", {}))
+        b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=False)
+        b._target_still_present = mock.Mock(return_value=True)
+        b._revalidate_candidate = mock.Mock(side_effect=valid if isinstance(valid, list) else None,
+                                            return_value=valid if not isinstance(valid, list) else None)
+        b._apply_resource_limits = mock.Mock(return_value=True)
+        state = mock.Mock()
+        state.top_data_at = 0.0
+        state.candidate_floor_active = True
+        state.reach_threshold = True
+        state.top_consume_apps = [{"process": {"name": f"x{i}"}} for i in range(candidates)]
+        state.stale_top_batch_reason.return_value = None
+        # Like the real state: dropping the batch empties the list the rest of the pass reads.
+        state.drop_top_batch.side_effect = lambda: state.top_consume_apps.clear()
+        b.top_prefetcher = mock.Mock()
+        b._tick_separated_policy(state, "critical", "low", True)
+        return b, state
+
+    def test_a_rejected_only_candidate_is_not_limited_and_does_not_crash_the_pass(self):
+        """Regression: the back-off drops the whole list, and the code after it then popped the
+        head of the now-empty list ('pop from empty list' -> 'Error in monitor loop')."""
+        b, state = self._policy_tick(valid=False)
+        b._apply_resource_limits.assert_not_called()
+        state.drop_top_batch.assert_called_once()
+        state.schedule_recheck.assert_called_once_with(3.0)     # a fresh sample, looked at again soon
+        b.top_prefetcher.start.assert_called_once_with("no_candidate", force=True)
+        self.assertEqual(getattr(b, "_sys_limit_count", 0), 0)  # and the limit pacing is untouched
+
+    def test_a_dead_first_candidate_is_stepped_over_in_the_same_pass(self):
+        """It used to cost a whole idle_check_interval (10 s) per dead entry."""
+        b, state = self._policy_tick(valid=[False, False, True], candidates=3)
+        self.assertEqual(b._revalidate_candidate.call_count, 3)
+        b._apply_resource_limits.assert_called_once()
+        self.assertEqual(getattr(b, "_sys_limit_count", 0), 1)  # the one limit
+        state.schedule_recheck.assert_not_called()
+        self.assertEqual(getattr(b, "_empty_streak", 0), 0)
+
+    def test_the_back_off_says_why_each_candidate_was_passed_over(self):
+        """'no usable candidate' alone cannot be diagnosed from a log (it was not, once)."""
+        b, _ = self._policy_tick_with(limited_first=True, valid=[False])
+        messages = [c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0]
+                    for c in b._test_logger.info.call_args_list]
+        joined = " | ".join(messages)
+        self.assertIn("no usable candidate in the held list", joined)
+        self.assertIn("x0: already limited", joined)
+        self.assertIn("x1: failed the live check", joined)
+
+    def _policy_tick_with(self, limited_first, valid):
+        b = object.__new__(DynamicBalancer)
+        b._hold_for_limit_to_settle = mock.Mock(return_value=False)
+        b._tick_memory_reclaim = mock.Mock()
+        b._refilter_held_batch = mock.Mock()
+        b._update_dominant_flag_from_top = mock.Mock()
+        b._skip_candidates_below_floor = mock.Mock()
+        b._handle_critical_pressure = mock.Mock(return_value=(True, False, "x.scope", {}))
+        b._target_has_auto_cpu_mem_limit = mock.Mock(side_effect=[limited_first, False])
+        b._target_still_present = mock.Mock(return_value=True)
+        b._revalidate_candidate = mock.Mock(side_effect=valid)
+        b._apply_resource_limits = mock.Mock(return_value=True)
+        b.top_prefetcher = mock.Mock()
+        state = mock.Mock()
+        state.top_data_at = 0.0
+        state.candidate_floor_active = True
+        state.reach_threshold = True
+        state.top_consume_apps = [{"process": {"name": "x0"}}, {"process": {"name": "x1"}}]
+        state.stale_top_batch_reason.return_value = None
+        state.drop_top_batch.side_effect = lambda: state.top_consume_apps.clear()
+        with mock.patch.object(balancer_mod, "logger") as log:
+            b._tick_separated_policy(state, "critical", "low", True)
+        b._test_logger = log
+        return b, state
+
+    def test_at_most_one_limit_per_pass(self):
+        b, _ = self._policy_tick(valid=[True, True], candidates=2)
+        b._apply_resource_limits.assert_called_once()
+
+    def test_all_candidates_dead_is_one_back_off_not_one_per_entry(self):
+        b, state = self._policy_tick(valid=[False, False, False], candidates=3)
+        b._apply_resource_limits.assert_not_called()
+        self.assertEqual(b._empty_streak, 1)
+        state.schedule_recheck.assert_called_once()
+
+    def test_a_valid_candidate_is_limited(self):
+        b, _ = self._policy_tick(valid=True)
+        b._apply_resource_limits.assert_called_once()
+
+
+class HeldBatchFreshnessTests(unittest.TestCase):
+    """A newer top-consumer sample replaces the held batch, and a dead batch is re-checked soon."""
+
+    def _run(self, held_age, cache_age):
+        b = object.__new__(DynamicBalancer)
+        b._hold_for_limit_to_settle = mock.Mock(return_value=False)
+        b._tick_memory_reclaim = mock.Mock()
+        b._refilter_held_batch = mock.Mock()
+        b._update_dominant_flag_from_top = mock.Mock()
+        b._skip_candidates_below_floor = mock.Mock()
+        b._handle_critical_pressure = mock.Mock(return_value=(False, False, None, None))
+        b._target_has_auto_cpu_mem_limit = mock.Mock(return_value=True)
+        b._small_candidates_add_up = mock.Mock(return_value=False)
+        b._drop_excluded_candidates = lambda apps: apps
+        b.top_prefetcher = mock.Mock()
+        b.top_prefetcher.cache_age.return_value = cache_age
+        b.top_prefetcher.resolve_for_critical.return_value = ([{"process": {"name": "new"}}], True)
+        state = mock.Mock()
+        state.top_data_at = time.time() - held_age
+        state.top_consume_apps = [{"process": {"name": "old"}}]
+        state.stale_top_batch_reason.return_value = None
+        state.keep_top_batch.side_effect = lambda apps, *a: setattr(state, "top_consume_apps", apps)
+        state.drop_top_batch.side_effect = lambda: setattr(state, "top_consume_apps", [])
+        b._tick_separated_policy(state, "critical", "low", True)
+        return b, state
+
+    def test_a_clearly_newer_sample_replaces_the_held_batch(self):
+        b, state = self._run(held_age=80.0, cache_age=4.0)
+        state.drop_top_batch.assert_called()
+        b.top_prefetcher.resolve_for_critical.assert_called_once()
+
+    def test_a_barely_newer_sample_does_not(self):
+        b, state = self._run(held_age=20.0, cache_age=18.0)
+        b.top_prefetcher.resolve_for_critical.assert_not_called()
+
+    def test_schedule_recheck_brings_the_next_pass_forward(self):
+        from balancer.balancer import _MonitorLoopState
+        state = _MonitorLoopState(default_idle_check_interval=10.0, idle_check_interval=10.0)
+        state.current_time = 1000.0
+        state.last_check_time = 1000.0
+        state.schedule_recheck(5.0)
+        self.assertEqual(state.last_check_time + state.idle_check_interval, 1005.0)   # due in 5 s
+        state.schedule_recheck(120.0)                                                # never later than idle
+        self.assertEqual(state.last_check_time + state.idle_check_interval, 1010.0)
+
+
+class EarlyPrefetchTests(unittest.TestCase):
+    """The climb is looked at every pass, and the slope arm resamples at most every 10 s."""
+
+    def _balancer(self, rise, cache_age, pre_oom=False):
+        b = object.__new__(DynamicBalancer)
+        b.control_manager = types.SimpleNamespace(
+            is_memory_pre_oom=pre_oom, swap=types.SimpleNamespace(mem_rise_rate=lambda: rise))
+        b.top_prefetcher = mock.Mock()
+        b.top_prefetcher.cache_age.return_value = cache_age
+        return b
+
+    def _run(self, b):
+        state = types.SimpleNamespace(prev_pre_oom=False)
+        b._maybe_prefetch_early(state)
+        return b.top_prefetcher.start.call_args_list
+
+    def test_climbing_with_an_old_cache_warms_it(self):
+        calls = self._run(self._balancer(rise=0.2, cache_age=60.0))
+        self.assertEqual([c.args for c in calls], [("memory_climbing",)])
+
+    def test_climbing_with_a_young_cache_does_not_resample(self):
+        self.assertEqual(self._run(self._balancer(rise=0.2, cache_age=4.0)), [])
+
+    def test_no_climb_no_prefetch(self):
+        self.assertEqual(self._run(self._balancer(rise=0.01, cache_age=999.0)), [])
+
+    def test_entering_the_pre_oom_band_still_fires_once(self):
+        b = self._balancer(rise=0.0, cache_age=999.0, pre_oom=True)
+        state = types.SimpleNamespace(prev_pre_oom=False)
+        b._maybe_prefetch_early(state)
+        b._maybe_prefetch_early(state)                     # still in the band: an edge, not a level
+        self.assertEqual(b.top_prefetcher.start.call_count, 1)
+
+
 class HeldQueueTests(unittest.TestCase):
     """The balancer side of the held-app queue."""
 
@@ -303,6 +661,7 @@ class HeldQueueTests(unittest.TestCase):
         b.app_priority_queue.put((_entry(gone, "Dead"), 100))
         b.app_priority_queue.put((_entry(live, "Live"), 10))
         state = mock.Mock()
+        state.top_data_at = 0.0
 
         b._drain_pending_app_queue(state)
 
@@ -353,6 +712,7 @@ class HeldQueueTests(unittest.TestCase):
         self.addCleanup(_reap, other)
         b.app_priority_queue.put((_entry(other, start_time=1), 10))
         state = mock.Mock()
+        state.top_data_at = 0.0
 
         b._drain_pending_app_queue(state)
 
@@ -366,6 +726,7 @@ class HeldQueueTests(unittest.TestCase):
         gone.wait()
         b.app_priority_queue.put((_entry(gone, start_time=5), 10))
         state = mock.Mock()
+        state.top_data_at = 0.0
         b._drain_pending_app_queue(state)
         state.reset.assert_called_once_with()
 
@@ -375,6 +736,7 @@ class HeldQueueTests(unittest.TestCase):
         self.addCleanup(_reap, p)
         b.app_priority_queue.put((_entry(p), 10))
         state = mock.Mock()
+        state.top_data_at = 0.0
         with mock.patch.object(balancer_mod.os, "kill", side_effect=ProcessLookupError):
             b._drain_pending_app_queue(state)  # must not raise
         state.reset.assert_called_once_with()

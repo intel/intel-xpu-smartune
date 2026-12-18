@@ -48,5 +48,6 @@ Using the dashboard, one tab at a time. Start with *Getting started*.
 | [Balancer guide](design/balancer.md) | Every scenario the balancer acts on under Auto and Manual control, what it adjusts, and all tunable parameters |
 | [Pressure algorithm](design/pressure-algorithm.md) | How the system and disk I/O pressure scores and levels are computed |
 | [Disk I/O under pressure](design/disk-io-throttle-results.md) | Measured effect of `io.max` caps on real throughput |
+| [CPU / memory under pressure](design/passive-limit-results.md) | Measured effect of the passive CPU/memory limit: how fast it lands, which app it picks, and what the runs caught |
 | [Balancer README](../balancer/README.md) | Resource governance & app priority management |
 | [Dashboard README](../dashboard/README.md) | Front-end development |

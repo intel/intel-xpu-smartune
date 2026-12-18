@@ -27,6 +27,7 @@ from monitor import PSIMonitor
 from monitor.app_discovery import is_noise_process
 from monitor.cgroup import IO_STAT_FIELDS, as_io_rates, io_stat_deltas, snapshot_cgroup_io
 from monitor.disk_pressure import DiskIOMonitor, disk_name_for_devno
+from monitor import consumer_thresholds
 from monitor.npu_monitor import parse_npu_fdinfo
 from utils.self_ident import is_own_process
 
@@ -36,11 +37,8 @@ _GPU_SAMPLE_INTERVAL = 0.3  # seconds between the two fdinfo snapshots for GPU u
 # `samples * interval` inside _get_top_processes and is flat in n; only the
 # candidate pool grows (9 -> 15). The balancer consumes one per tick.
 _TOP_CONSUMER_BATCH = 5
-# Minimum resources a candidate set must hold to be worth limiting. The smallest
-# limit we ever apply leaves an app 30% of its share, more for already-controlled
-# apps, so 25% here avoids false negatives.
-_THRESHOLD_CPU_PCT = 25  # per-core CPU%
-_THRESHOLD_MEM_FRACTION = 0.25  # fraction of MemTotal
+# What is worth limiting (one large app, or small ones that add up) lives in
+# consumer_thresholds so the balancer's per-candidate test uses the same numbers.
 _BARE_INTERPRETER_RE = re.compile(
     r'^(?:bash|sh|dash|zsh|fish|tcsh|python(?:\d+(?:\.\d+)*)?|node(?:js)?)$')
 
@@ -1171,15 +1169,12 @@ class ResourceMonitor:
         return None
 
     def _candidates_reach_threshold(self, processes):
-        """Whether the candidate set holds enough CPU or memory to be worth limiting.
+        """Whether the candidate set is worth limiting at all.
 
-        The leader is tested on its own first, so a single dominant app behaves
-        exactly as it always has. Only when no one app clears the bar is the set
-        judged together: many small apps can starve the box without any of them
-        looking big individually, and limiting them one per tick is the only thing
-        that moves the needle there. The aggregate test is self-gating -- when the
-        shortfall sits in page cache or the kernel rather than in these apps, the
-        sum stays small and the ladder stands down.
+        True when one candidate is a large consumer on its own (CPU >= 25% or memory >= 15% of
+        MemTotal), or -- with no large one -- when the small candidates add up (CPU >= 70% or
+        memory >= 50% of MemTotal).  See ``consumer_thresholds`` for why the second bar is
+        higher and why it never includes the large consumers.
 
         `mem_rss` is in GB (see _get_top_processes), so it compares against total
         memory in GB.
@@ -1187,23 +1182,25 @@ class ResourceMonitor:
         if not processes:
             return True
 
-        mem_bar_gb = psutil.virtual_memory().total / (1024 ** 3) * _THRESHOLD_MEM_FRACTION
-        leader = processes[0]
-        if leader['cpu_avg'] >= _THRESHOLD_CPU_PCT or leader['mem_rss'] >= mem_bar_gb:
+        total_gb = psutil.virtual_memory().total / (1024 ** 3)
+        small = []
+        for p in processes:
+            if consumer_thresholds.is_large_consumer(p['cpu_avg'], p['mem_rss'], total_gb):
+                return True
+            small.append((p['cpu_avg'], p['mem_rss']))
+
+        cpu_sum = sum(c for c, _ in small)
+        mem_sum = sum(m for _, m in small)
+        leader_name = next(iter(processes[0]['names']), 'unknown')
+        if consumer_thresholds.small_consumers_add_up(small, total_gb):
+            logger.debug(f"No single top consumer is large, but the {len(processes)} candidates "
+                         f"together are (cpu {cpu_sum:.1f}%, mem {mem_sum:.2f} GB of {total_gb:.1f} GB) "
+                         f"- arming on the candidate set")
             return True
 
-        cpu_sum = sum(p['cpu_avg'] for p in processes)
-        mem_sum = sum(p['mem_rss'] for p in processes)
-        leader_name = next(iter(leader['names']), 'unknown')
-        if cpu_sum >= _THRESHOLD_CPU_PCT or mem_sum >= mem_bar_gb:
-            logger.debug(f"No single top consumer reaches the thresholds, but {len(processes)} "
-                         f"candidates together do (cpu {cpu_sum:.1f}%, mem {mem_sum:.2f} GB "
-                         f"vs {mem_bar_gb:.2f} GB) - arming on the candidate set")
-            return True
-
-        logger.debug(f"Top process - {leader_name} corresponding app does not meet minimum "
-                     f"resource thresholds, nor do its {len(processes)} candidates together "
-                     f"(cpu {cpu_sum:.1f}%, mem {mem_sum:.2f} GB vs {mem_bar_gb:.2f} GB)")
+        logger.debug(f"Top process - {leader_name} corresponding app is not a large consumer, "
+                     f"nor do its {len(processes)} candidates add up "
+                     f"(cpu {cpu_sum:.1f}%, mem {mem_sum:.2f} GB of {total_gb:.1f} GB)")
         return False
 
     def get_top_resource_consumers(self, n=_TOP_CONSUMER_BATCH):

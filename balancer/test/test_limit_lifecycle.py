@@ -100,14 +100,17 @@ class _Prefetcher:
         self.resolved = 0
         self.started = []
 
-    def resolve_for_critical(self):
+    def resolve_for_critical(self, newer_than=None):
         self.resolved += 1
         return list(self.apps), self.reach_threshold
 
     def is_stale(self):
         return self._stale
 
-    def start(self, reason):
+    def cache_age(self):
+        return float("inf")          # nothing cached: a climb is always worth a sample
+
+    def start(self, reason, force=False):
         self.started.append(reason)
 
 
@@ -432,8 +435,9 @@ class EarlyPrefetchTests(unittest.TestCase):
         return b
 
     def _tick(self, b, state, pressure="low"):
-        b._maybe_trigger_prefetch(state, pressure=pressure, disk_level="low",
-                                  passive_enabled=True)
+        # The pre-OOM-band and slope arms run on every loop pass (not inside the
+        # idle_check gate that _maybe_trigger_prefetch sits behind), so that is what is driven here.
+        b._maybe_prefetch_early(state)
         return b.top_prefetcher.started
 
     def test_entering_the_band_warms_the_cache_while_the_level_says_low(self):
@@ -566,6 +570,102 @@ class CriticalResolveCacheTests(unittest.TestCase):
         self.assertEqual(apps, [])
         self._settle(p)
         self.assertEqual(len(calls), 2, "background refresh should have run")
+
+
+class TooOldCacheTests(unittest.TestCase):
+    """A list minutes old is not acted on: it names apps, pids and ranks that have moved on."""
+
+    def test_a_list_past_the_usable_age_is_resampled_not_used(self):
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return [_candidate('fresh.scope')], True
+
+        p = TopConsumerPrefetcher(fetch)
+        with p._lock:
+            p._cache.update(apps=[_candidate('old.scope')], reach_threshold=True,
+                            fetched_at=time.time() - p.MAX_USABLE_AGE - 5)
+        apps, _ = p.resolve_for_critical()
+        self.assertEqual([c['app']['id'] for c in apps], ['fresh.scope'])
+        self.assertEqual(len(calls), 1)
+        self.assertLess(p.cache_age(), 5)                  # and the answer is kept for the next call
+
+    def test_a_list_between_stale_and_unusable_is_still_returned_now(self):
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return [_candidate('fresh.scope')], True
+
+        p = TopConsumerPrefetcher(fetch)
+        with p._lock:
+            p._cache.update(apps=[_candidate('old.scope')], reach_threshold=True,
+                            fetched_at=time.time() - p.MAX_CACHE_AGE - 10)
+        apps, _ = p.resolve_for_critical()
+        self.assertEqual([c['app']['id'] for c in apps], ['old.scope'])      # no blocking
+
+    def test_cache_age_is_infinite_before_any_fetch(self):
+        self.assertEqual(TopConsumerPrefetcher(lambda: ([], False)).cache_age(), float("inf"))
+
+
+class InflightWaitTests(unittest.TestCase):
+    """Waiting for a fetch that is already running -- instead of racing it with a second one."""
+
+    def _slow(self, seconds, apps):
+        calls = []
+
+        def fetch():
+            calls.append(time.time())
+            time.sleep(seconds)
+            return apps, True
+        return fetch, calls
+
+    def test_a_cold_critical_waits_for_the_running_prefetch_instead_of_sampling_again(self):
+        """Event.wait() on the in-flight flag returned at once (it is set *while* a fetch runs),
+        so this used to log 'waited 0.00s' and start a duplicate multi-second sample."""
+        fetch, calls = self._slow(0.4, [_candidate('hog.scope')])
+        p = TopConsumerPrefetcher(fetch)
+        p.start("warm")
+        started = time.time()
+        apps, _ = p.resolve_for_critical()
+        self.assertEqual([c['app']['id'] for c in apps], ['hog.scope'])
+        self.assertEqual(len(calls), 1, "must not start a second fetch")
+        self.assertGreaterEqual(time.time() - started, 0.3)
+
+    def test_a_requested_fresh_sample_is_waited_for(self):
+        fetch, calls = self._slow(0.4, [_candidate('new.scope')])
+        p = TopConsumerPrefetcher(fetch)
+        with p._lock:
+            p._cache.update(apps=[_candidate('old.scope')], reach_threshold=True,
+                            fetched_at=time.time() - 5)
+        asked_at = time.time()
+        p.start("no_candidate", force=True)
+        apps, _ = p.resolve_for_critical(newer_than=asked_at)
+        self.assertEqual([c['app']['id'] for c in apps], ['new.scope'])
+        self.assertEqual(len(calls), 1)
+
+    def test_without_a_fetch_running_the_old_list_is_returned_at_once(self):
+        fetch, calls = self._slow(0.4, [_candidate('new.scope')])
+        p = TopConsumerPrefetcher(fetch)
+        with p._lock:
+            p._cache.update(apps=[_candidate('old.scope')], reach_threshold=True,
+                            fetched_at=time.time() - 5)
+        started = time.time()
+        apps, _ = p.resolve_for_critical(newer_than=time.time())
+        self.assertEqual([c['app']['id'] for c in apps], ['old.scope'])
+        self.assertLess(time.time() - started, 0.2)
+        self.assertEqual(calls, [])
+
+    def test_force_skips_the_debounce_but_not_the_in_flight_check(self):
+        fetch, calls = self._slow(0.3, [_candidate('x.scope')])
+        p = TopConsumerPrefetcher(fetch)
+        self.assertTrue(p.start("first"))
+        self.assertFalse(p.start("second", force=True), "a fetch is already running")
+        p._wait_inflight(2.0)
+        self.assertFalse(p.start("third"), "cache is fresh: debounced")
+        self.assertTrue(p.start("fourth", force=True), "forced past the debounce")
+        p._wait_inflight(2.0)
 
 
 class DiskPrefetchPriorityTests(unittest.TestCase):

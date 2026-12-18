@@ -22,6 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _BALANCER_ROOT = os.path.join(_REPO_ROOT, "balancer")
@@ -36,6 +37,7 @@ _logger_module.get_logger = lambda name=None: _test_logger
 _logger_module.current_log_context = lambda: {}
 sys.modules["utils.logger"] = _logger_module
 
+from controller import swap as swap_mod  # noqa: E402
 from controller.swap import (  # noqa: E402
     GB,
     MB,
@@ -349,6 +351,58 @@ class ReleaseTests(TempDirTest):
         ctl.release(dry_run=False)
         self.assertTrue(os.path.exists(os.path.join(self.dir, "swap.img")))
         self.assertTrue(os.path.exists(os.path.join(self.dir, "README")))
+
+    def test_stopping_defers_the_idle_shrink_without_swapoff(self):
+        """After shutdown a queued idle shrink must not start another swapoff:
+        it can run for minutes and the interpreter waits for it at exit."""
+        self.touch("swap-01.img")
+        ctl, runner = self.controller_with(
+            [f"{self.dir}/swap-01.img\tfile\t2097152\t1048576\t-2"],
+            snapshot(mem_available_mb=16 * 1024))
+        ctl.request_stop()
+        results = ctl.release(dry_run=False)
+        self.assertEqual(runner.calls, [])
+        self.assertIn("stopping", results[0].reason)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "swap-01.img")))
+
+    def test_stopping_still_releases_the_empty_files_at_shutdown(self):
+        self.touch("swap-02.img")
+        ctl, runner = self.controller_with(
+            [f"{self.dir}/swap-02.img\tfile\t8388604\t0\t-2"],
+            snapshot(mem_available_mb=24 * 1024))
+        ctl.request_stop()
+        results = ctl.release(dry_run=False, only_unused=True)
+        self.assertTrue(results[0].ok, results[0].reason)
+        self.assertEqual(runner.names(), ["swapoff"])
+
+    def test_swapoff_killed_by_a_signal_during_shutdown_is_not_an_error(self):
+        self.touch("swap-01.img")
+        ctl, _ = self.controller_with(
+            [f"{self.dir}/swap-01.img\tfile\t2097152\t1048576\t-2"],
+            snapshot(mem_available_mb=16 * 1024))
+        # Ctrl+C lands while swapoff is already running: the stop flag is raised after the
+        # call began, and the child comes back killed by SIGINT (-2).
+        def runner(argv, timeout=60):
+            ctl.request_stop()
+            return -2, "", ""
+        ctl._runner = runner
+        with mock.patch.object(swap_mod, "logger") as log:
+            results = ctl.release(dry_run=False)
+        self.assertFalse(results[0].ok)
+        self.assertIn("interrupted by shutdown", results[0].reason)
+        log.error.assert_not_called()
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "swap-01.img")))
+
+    def test_swapoff_killed_by_a_signal_while_running_is_still_an_error(self):
+        self.touch("swap-01.img")
+        ctl, _ = self.controller_with(
+            [f"{self.dir}/swap-01.img\tfile\t2097152\t1048576\t-2"],
+            snapshot(mem_available_mb=16 * 1024))
+        ctl._runner = lambda argv, timeout=60: (-9, "", "")
+        with mock.patch.object(swap_mod, "logger") as log:
+            results = ctl.release(dry_run=False)
+        self.assertIn("swapoff failed", results[0].reason)
+        log.error.assert_called_once()
 
     def test_dry_run_releases_nothing(self):
         self.touch("swap-01.img")

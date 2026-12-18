@@ -4,7 +4,9 @@
 import os
 import pwd
 import re
+import signal
 import subprocess # nosec
+import threading
 import time
 from subprocess import check_output # nosec
 from typing import Optional
@@ -20,6 +22,15 @@ class Controller:
         self.cgroup_mount = self.config.cgroup_mount
         self.cpus = os.cpu_count()
         self.uid = self.get_uid()
+        # Background systemd syncs after a direct cgroupfs write, see
+        # _schedule_systemd_sync.  The generation per unit lets a later change
+        # (or a newer sync) retire a sync that is still waiting on D-Bus.
+        self._sync_lock = threading.Lock()
+        self._sync_gen = {}
+        # unit -> Events, each set when one memory.high write (kernel reclaim included) is done.
+        # A list, not one Event: a second write to the same unit must not hide the first, which
+        # may still be reclaiming.  Finished ones are pruned on every access.
+        self._reclaim_done = {}
 
     def get_uid(self):
         slices_cmd = ["systemctl", "list-units", "--type=slice", "user-*.slice", "--no-legend"]
@@ -419,10 +430,22 @@ class Controller:
             cpu_quota: Optional[int] = None,
             mem_high: Optional[int] = None,
             io_weight: Optional[int] = None,
-            is_restore: bool = False
+            is_restore: bool = False,
+            prefer_cgroupfs: bool = False,
+            _systemctl_timeout: Optional[float] = None,
+            _sync_gen: Optional[int] = None,
     ) -> bool:
         """
         Set resource limits safely (CPU / memory / IO).
+        :param prefer_cgroupfs: passive limits only.  Write cpu.max / memory.high
+            directly and verify them, then let systemd catch up in the background
+            once the memory.high reclaim is done.  Needed because a memory.high
+            write reclaims in the writer, and when systemd is that writer its main
+            loop stalls (every --user systemctl call then times out, for any unit)
+            for as long as the hog takes to shrink.  If the direct write cannot be
+            verified, falls back to systemctl (2 attempts of at most 5 s).  Manual
+            limits and restores never take this path.
+        :param _systemctl_timeout, _sync_gen: internal, used by the background sync.
         :param cpu_quota: CPU percentage (None = no change, valid range 1-100)
         :param mem_high: Memory soft limit in MB (None = no change, must be > 0)
         :param io_weight: IO weight (None = no change, valid range 1-10000, default 100)
@@ -477,6 +500,15 @@ class Controller:
             logger.warning(f"No matching unit for {app_id}")
             return False
 
+        if _sync_gen is None:
+            # A foreground change supersedes any background sync still queued.
+            self._invalidate_sync(matching_app)
+        # Passive limits: the cgroup is written directly first (see the docstring).
+        passive = bool(prefer_cgroupfs and not is_restore and _sync_gen is None)
+        if passive and self._apply_via_cgroupfs(matching_app, cpu_quota, mem_high):
+            self._schedule_systemd_sync(matching_app, app_id, cpu_quota, mem_high, io_weight)
+            return True
+
         properties = []
         if not is_restore:
             if cpu_quota is not None:
@@ -496,7 +528,9 @@ class Controller:
                 "MemoryHigh=",
             ])
 
-        _MAX_RETRIES = 3
+        _MAX_RETRIES = self._PASSIVE_RETRIES if passive else 3
+        if passive:
+            _systemctl_timeout = self._SYNC_TIMEOUT
         try:
             dbus_address = None
             if getattr(self.config, "vendor", "") == "generic" and unit_type not in ('scope', 'system_service'):
@@ -536,15 +570,11 @@ class Controller:
 
             logger.info(f"Executing command: {' '.join(cmd)}")
             for attempt in range(1, _MAX_RETRIES + 1):
+                if _sync_gen is not None and self._sync_is_stale(matching_app, _sync_gen):
+                    logger.info(f"Background systemd sync for {matching_app} superseded; stopping")
+                    return False
                 try:
-                    result = subprocess.run(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        check=True,
-                        env=run_env
-                    )
+                    result = self._run_systemctl(cmd, env=run_env, timeout=_systemctl_timeout)
                     logger.info(f"Executed result: {result}")
                     # systemctl exiting 0 only means systemd accepted the
                     # property.  Confirm against cgroupfs, never against
@@ -552,22 +582,318 @@ class Controller:
                     # systemd last set even after a direct write has replaced
                     # it in the kernel, so drift would be invisible exactly
                     # where it matters.
-                    self.verify_applied_limits(
+                    verdict = self.verify_applied_limits(
                         matching_app, cpu_quota, mem_high, is_restore)
+                    if is_restore and verdict is not None and not verdict.get("ok"):
+                        # systemd only writes what it believes changed.  After a direct
+                        # cgroupfs limit whose systemd sync has not happened yet, it believes
+                        # nothing is set, so "CPUQuota=" writes nothing and cpu.max stays
+                        # capped while the registry says the app is restored.
+                        self._clear_limits_via_cgroupfs(matching_app)
                     return True
                 except subprocess.CalledProcessError as e:
+                    stderr = (e.stderr or "").strip()
+                    if "not found" in stderr or "not loaded" in stderr:
+                        # The unit is gone (its cgroup directory can linger for a moment, which
+                        # is why callers that checked for it first still get here).  Retrying
+                        # cannot help, and a limit dies with its unit: for a restore that is
+                        # the outcome wanted.
+                        if is_restore:
+                            logger.info(f"{matching_app} is already gone; nothing to restore")
+                            return True
+                        logger.warning(f"{matching_app} is gone ({stderr}); not retrying")
+                        return False
                     logger.warning(
                         f"Attempt {attempt}/{_MAX_RETRIES} failed for {matching_app}: "
-                        f"returncode={e.returncode}, stderr={e.stderr.strip()}"
+                        f"returncode={e.returncode}, stderr={stderr}"
                     )
                     if attempt < _MAX_RETRIES:
                         time.sleep(0.5)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        f"Attempt {attempt}/{_MAX_RETRIES} timed out for {matching_app} "
+                        f"after {_systemctl_timeout}s"
+                    )
 
-            logger.error(f"Failed to set resource for {matching_app} after {_MAX_RETRIES} attempts")
+            if _sync_gen is not None:
+                # Background sync only: the cap is already in force, so this is not an error.
+                logger.warning(f"systemd sync for {matching_app} failed after {_MAX_RETRIES} attempts")
+            else:
+                logger.error(f"Failed to set resource for {matching_app} after {_MAX_RETRIES} attempts")
             return False
         except Exception as e:
             logger.error(f"Set resource failed: {str(e)}")
             return False
+
+    @staticmethod
+    def _run_systemctl(cmd, env, timeout):
+        """Run a (sudo -u ... systemctl ...) command; on timeout kill the whole tree.
+
+        Without a timeout this is the plain ``subprocess.run`` the manual path has
+        always used.  With one, ``subprocess.run`` would kill only its direct child --
+        ``sudo`` -- and leave the ``systemctl`` under it queued on a busy systemd.
+        """
+        if timeout is None:
+            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, check=True, env=env)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=env, start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            Controller._kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # nosec - best effort reaping
+                pass
+            raise
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, out, err)
+        return subprocess.CompletedProcess(cmd, 0, out, err)
+
+    @staticmethod
+    def _kill_process_tree(proc) -> None:
+        """SIGKILL *proc*, everything under it, and its process group."""
+        victims = []
+        try:
+            import psutil
+            victims = psutil.Process(proc.pid).children(recursive=True)
+        except Exception:  # nosec - psutil missing or the process is already gone
+            pass
+        for child in victims:
+            try:
+                child.kill()
+            except Exception:  # nosec - already exited
+                pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)    # new session: pgid == pid
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    # -- direct cgroupfs path (passive limits) -------------------------------------
+    _SYNC_TIMEOUT = 5.0     # seconds per systemctl call (passive limits and the background sync)
+    _PASSIVE_RETRIES = 2    # systemctl attempts for a passive limit when the direct write is unavailable
+    _SYNC_ROUNDS = 3        # rounds of (up to 3 attempts); the cap is already in force
+    _SYNC_ROUND_DELAY = 2.0
+
+    def _enable_controller(self, cgroup_dir: str, controller: str) -> bool:
+        """Delegate *controller* down to *cgroup_dir*'s parent (cgroup.subtree_control).
+
+        Same idea as ``IOController.enable_io_controller``.  Needed because
+        ``cpu.max`` only exists where the controller is enabled in the parent, and
+        systemd drops ``+cpu`` again when no unit carries a CPUQuota.
+        """
+        mount = os.path.realpath(self.cgroup_mount)
+        parent = os.path.dirname(os.path.realpath(cgroup_dir))
+        chain = []
+        current = parent
+        while current.startswith(mount):
+            chain.append(current)
+            if current == mount:
+                break
+            current = os.path.dirname(current)
+        for directory in reversed(chain):  # top-down: a child can only enable what its parent has
+            control = os.path.join(directory, "cgroup.subtree_control")
+            try:
+                with open(control, encoding="utf-8") as handle:
+                    if controller in handle.read().split():
+                        continue
+                app_utils.write_cgroup_file(f"+{controller}", control)
+            except OSError as exc:
+                logger.debug(f"Cannot enable {controller} in {directory}: {exc}")
+                return False
+        return True
+
+    def _apply_via_cgroupfs(self, unit: str, cpu_quota: Optional[int],
+                            mem_high: Optional[int]) -> bool:
+        """Write cpu.max / memory.high straight into cgroupfs and read them back.
+
+        Same values systemd would write for ``CPUQuota=<q*cpus>%`` / ``MemoryHigh=<m>M``
+        (``<q*cpus*1000> 100000`` and ``<m*1048576>``).  Returns False -- leaving the
+        caller to use systemctl -- if the cgroup is unknown, a controller cannot be
+        enabled, a write fails, or the read-back does not match.
+        """
+        path = self.find_cgroup_dir(unit)
+        if not path:
+            return False
+        cpu_value = "max 100000" if cpu_quota is None else f"{int(cpu_quota * self.cpus * 1000)} 100000"
+        mem_value = "max" if mem_high is None else str(int(mem_high) * 1024 * 1024)
+        try:
+            for name, value, controller, clearing in (
+                    ("cpu.max", cpu_value, "cpu", cpu_quota is None),
+                    ("memory.high", mem_value, "memory", mem_high is None)):
+                # A memory.high write reclaims in the writer until the cgroup is under
+                # the new limit -- that reclaim is what actually brings a hog down and
+                # ends the critical pressure, so it must happen (it is what systemd did
+                # for us before).  But it takes ~10 s per 2 GB, so it runs off the
+                # caller's thread; the limit itself is set before reclaim starts.
+                target = os.path.join(path, name)
+                if not os.path.exists(target):
+                    if clearing:
+                        continue  # no file == no cap in force
+                    if not self._enable_controller(path, controller) or not os.path.exists(target):
+                        logger.info(f"{name} unavailable for {unit}")
+                        return False
+                if name == "memory.high":
+                    self._write_memory_high(unit, value, target)
+                else:
+                    app_utils.write_cgroup_file(value, target)
+        except OSError as exc:
+            logger.warning(f"Direct cgroupfs write failed for {unit}: {exc}")
+            return False
+        verdict = self.verify_applied_limits(unit, cpu_quota, mem_high, False)
+        if not verdict or not verdict.get("ok"):
+            logger.warning(f"Direct cgroupfs write for {unit} did not read back")
+            return False
+        logger.info(f"Limit applied to {unit} directly in cgroupfs: "
+                    f"cpu.max='{cpu_value}' memory.high={mem_value}")
+        return True
+
+    def _clear_limits_via_cgroupfs(self, unit: str) -> bool:
+        """Lift whatever cpu.max / memory.high caps are still in force on *unit*."""
+        path = self.find_cgroup_dir(unit)
+        if not path:
+            return False
+        try:
+            for name, unlimited in (("cpu.max", "max 100000"), ("memory.high", "max")):
+                target = os.path.join(path, name)
+                try:
+                    with open(target, encoding="utf-8") as handle:
+                        current = handle.read().split()
+                except OSError:
+                    continue                      # controller not delegated: nothing is capped
+                if current and current[0] != "max":
+                    app_utils.write_cgroup_file(unlimited, target)
+        except OSError as exc:
+            logger.warning(f"Could not clear the remaining cgroup limits of {unit}: {exc}")
+            return False
+        logger.warning(f"systemctl restore of {unit} left cgroup limits in force; cleared them directly")
+        return True
+
+    _MEMORY_HIGH_WAIT = 1.0  # seconds to wait for the write before leaving the reclaim to run on
+
+    def _write_memory_high(self, unit: str, value: str, target: str) -> None:
+        """Write memory.high; let the kernel's reclaim-in-the-writer run in the background.
+
+        The kernel stores the new limit first and only then reclaims, so once the
+        write has had a moment the value reads back and the caller can go on.  A
+        failure (EINVAL, EACCES, ...) comes back immediately and is re-raised here.
+        """
+        outcome = []
+        finished = threading.Event()
+        with self._sync_lock:
+            self._prune_reclaims()
+            self._reclaim_done.setdefault(unit, []).append(finished)
+
+        def write():
+            try:
+                app_utils.write_cgroup_file(value, target)
+            except OSError as exc:
+                outcome.append(exc)
+            finally:
+                finished.set()
+
+        threading.Thread(target=write, daemon=True, name=f"memory-high-{unit[:40]}").start()
+        # Wait only as long as it takes the value to read back: the kernel stores the limit
+        # before it starts reclaiming, so that is a few milliseconds, not the fixed second it
+        # used to cost every limit.  _MEMORY_HIGH_WAIT is just the upper bound, for a writer
+        # thread that is slow to get scheduled on a machine at 100% CPU.
+        deadline = time.monotonic() + self._MEMORY_HIGH_WAIT
+        while True:
+            if finished.wait(0.02):
+                if outcome:
+                    raise outcome[0]
+                return
+            if self._memory_high_reads_back(target, value) or time.monotonic() >= deadline:
+                logger.info(f"memory.high of {unit} set; reclaim down to the new limit continues in the background")
+                return
+
+    @staticmethod
+    def _memory_high_reads_back(target: str, value: str) -> bool:
+        try:
+            with open(target, encoding="utf-8") as handle:
+                raw = handle.read().strip()
+        except OSError:
+            return False
+        if value == "max":
+            return raw == "max"
+        try:
+            return abs(int(raw) - int(value)) <= 4096      # the kernel rounds down to a page
+        except ValueError:
+            return False
+
+    def _prune_reclaims(self) -> None:
+        """Drop finished reclaim Events.  Caller holds ``_sync_lock``."""
+        for unit in list(self._reclaim_done):
+            self._reclaim_done[unit] = [e for e in self._reclaim_done[unit] if not e.is_set()]
+            if not self._reclaim_done[unit]:
+                del self._reclaim_done[unit]
+
+    def reclaim_in_progress(self) -> bool:
+        """True while a direct memory.high write is still reclaiming a cgroup."""
+        with self._sync_lock:
+            self._prune_reclaims()
+            return bool(self._reclaim_done)
+
+    def _invalidate_sync(self, unit: str) -> None:
+        with self._sync_lock:
+            self._sync_gen[unit] = self._sync_gen.get(unit, 0) + 1
+
+    def _sync_is_stale(self, unit: str, gen: int) -> bool:
+        with self._sync_lock:
+            return self._sync_gen.get(unit, 0) != gen
+
+    def _schedule_systemd_sync(self, unit: str, app_id: str, cpu_quota: Optional[int],
+                               mem_high: Optional[int], io_weight: Optional[int]) -> None:
+        """Make systemd's record of *unit* match what was just written to cgroupfs.
+
+        systemd re-applies the values it remembers on daemon-reload or any later
+        property change of the unit, which would overwrite a direct write.  The
+        cap is already in force, so this runs in the background with a short
+        per-call timeout and never blocks the caller; only the newest target for
+        a unit is synced.
+        """
+        with self._sync_lock:
+            gen = self._sync_gen.get(unit, 0) + 1
+            self._sync_gen[unit] = gen
+        threading.Thread(
+            target=self._run_systemd_sync,
+            args=(unit, app_id, cpu_quota, mem_high, io_weight, gen),
+            daemon=True, name=f"systemd-sync-{unit[:40]}",
+        ).start()
+
+    _SYNC_RECLAIM_WAIT = 600.0   # most we wait for a memory.high reclaim before syncing anyway
+
+    def _run_systemd_sync(self, unit, app_id, cpu_quota, mem_high, io_weight, gen) -> None:
+        # Telling systemd the value while the kernel is still reclaiming makes systemd
+        # run the same reclaim in its own main loop and stall; wait until it is done.
+        with self._sync_lock:
+            reclaims = list(self._reclaim_done.get(unit, ()))
+        deadline = time.monotonic() + self._SYNC_RECLAIM_WAIT
+        for reclaim in reclaims:
+            while not reclaim.wait(1.0):
+                if self._sync_is_stale(unit, gen) or time.monotonic() > deadline:
+                    break
+        for round_no in range(1, self._SYNC_ROUNDS + 1):
+            if self._sync_is_stale(unit, gen):
+                return
+            try:
+                ok = self._set_resource_quota(
+                    app_id, cpu_quota=cpu_quota, mem_high=mem_high, io_weight=io_weight,
+                    _systemctl_timeout=self._SYNC_TIMEOUT, _sync_gen=gen)
+            except Exception as exc:
+                logger.warning(f"systemd sync for {unit} raised: {exc}")
+                ok = False
+            if ok:
+                logger.info(f"systemd record for {unit} now matches cgroupfs")
+                return
+            time.sleep(self._SYNC_ROUND_DELAY)
+        logger.warning(
+            f"systemd record for {unit} could not be synced after {self._SYNC_ROUNDS} rounds; "
+            f"the cap is in force but a daemon-reload may revert it")
 
     def set_cpu_quota(self, app_id: str, cpu_quota: int, is_restore: bool = False):
         if is_restore:
@@ -611,7 +937,8 @@ class Controller:
         )
 
     def set_all_resources(self, app_id: str, cpu_quota: Optional[int] = None, mem_high: Optional[int] = None,
-                          io_weight: Optional[int] = None, is_restore: bool = False):
+                          io_weight: Optional[int] = None, is_restore: bool = False,
+                          prefer_cgroupfs: bool = False):
         """Set resource limits for an application (CPU, memory, and IO)."""
         if not is_restore and self_guard.is_protected(app_id):
             logger.error("Refusing to limit %s: %s", app_id, self_guard.refusal([app_id]))
@@ -630,7 +957,8 @@ class Controller:
             cpu_quota=cpu_quota,
             mem_high=mem_high,
             io_weight=io_weight,
-            is_restore=is_restore
+            is_restore=is_restore,
+            prefer_cgroupfs=prefer_cgroupfs
         )
 
 

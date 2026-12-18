@@ -41,6 +41,7 @@ takes ``dry_run`` and defaults it to True.
 import os
 import re
 import subprocess  # nosec - fixed argv lists, never a shell string
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -267,6 +268,13 @@ class SwapController:
         # When memory last dropped below the shrink watermark and stayed there.
         # None means "not relaxed right now"; see sample()/relaxed_for().
         self._relaxed_since: Optional[float] = None
+        # Set when the service is stopping: the long-running work (idle shrink,
+        # growth) must not start another file, or the process lingers behind it.
+        self._stopping = threading.Event()
+
+    def request_stop(self) -> None:
+        """Tell in-flight and queued swap work to stop starting new files."""
+        self._stopping.set()
 
     # -- command execution -------------------------------------------------
 
@@ -955,6 +963,12 @@ class SwapController:
         for device in active:
             result = ActionResult(dry_run=dry_run, path=device.path,
                                   bytes=device.used_bytes)
+            if self._stopping.is_set() and not only_unused:
+                # only_unused is the shutdown release itself (files holding nothing,
+                # which cost nothing to hand back); everything else waits for the next run.
+                result.reason = "deferred: service is stopping"
+                results.append(result)
+                continue
             if limit is not None and released >= limit:
                 result.reason = f"deferred: {released} file(s) released this round"
                 results.append(result)
@@ -981,6 +995,13 @@ class SwapController:
             code, _, err = self._runner(["swapoff", device.path],
                                         timeout=SWAPOFF_TIMEOUT_SEC)
             if code != 0:
+                if code < 0 and self._stopping.is_set():
+                    # Killed by a signal while the service was stopping (Ctrl+C reaches
+                    # the child too).  The swapfile simply stays active; not a fault.
+                    result.reason = f"swapoff interrupted by shutdown (signal {-code}); {device.path} left active"
+                    logger.info(f"[swap] {result.reason}")
+                    results.append(result)
+                    continue
                 result.reason = f"swapoff failed: {err or code}"
                 logger.error(f"[swap] {result.reason}")
                 results.append(result)
